@@ -1,0 +1,25 @@
+ -->
+<h3><a href="https://dascritch.github.io/cpu-audio/">CPU Audio webcomponent</a></h3>
+<ul id="pieddepage">
+    <li><a href="FEATURES">Features</a></li>
+    <li><a href="https://github.com/dascritch/cpu-audio/blob/master/INSTALL.md">Install</a></li>
+    <li><a href="https://github.com/dascritch/cpu-audio/blob/master/API.md">API</a></li>
+    <li><a href="https://dascritch.github.io/cpu-audio/applications/live_config.html">Config helper</a></li>
+    <li><a href="https://github.com/dascritch/cpu-audio/blob/master/TROUBLESHOOTING.md">Troubles</a></li>
+    <li><a href="https://github.com/dascritch/cpu-audio/blob/master/CONTRIBUTING.md">Contribute</a></li>
+    <li><a href="https://github.com/dascritch/cpu-audio/">Code</a></li>
+</ul>
+<p>Crafted with <span aria-label="love" role="img">♥</span> from Toulouse, France, for <a href="http://cpu.pm">CPU radio show</a></p>
+<script src="./build/cpu-audio.js" async></script>
+<script type="text/javascript">
+    document.addEventListener('DOMContentLoaded', () => {
+        if (!document.querySelector('cpu-audio')) {
+            return;
+        }
+        const controller = document.createElement('cpu-controller');
+        document.querySelector('h1.project-name').prepend(controller);
+        controller.setAttribute('mode', 'button');
+        controller.setAttribute('hide', 'panels');
+    });
+</script>
+<!-- 
