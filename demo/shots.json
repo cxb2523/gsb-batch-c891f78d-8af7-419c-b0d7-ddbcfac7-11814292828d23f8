@@ -1,0 +1,106 @@
+{
+  "shots": [
+    {
+      "name": "home",
+      "caption": "Start from a template, or pick up one of your designs.",
+      "alt": "OpenDesign's home page: a grid of templates above the recent designs."
+    },
+    {
+      "name": "editor",
+      "caption": "Design on a canvas, with templates, brand kits, text, shapes and images on the left and the selected object's settings on the right.",
+      "alt": "The OpenDesign editor with a two-page carousel open.",
+      "path": "/design/a1b2c3d4-0002-4000-8000-000000000002"
+    },
+    {
+      "name": "pages",
+      "caption": "A design can have several pages, exported together as one carousel PDF.",
+      "alt": "The editor with the pages strip open, showing both pages of a carousel.",
+      "path": "/design/a1b2c3d4-0002-4000-8000-000000000002",
+      "steps": [
+        {
+          "click": {
+            "text": "Pages (2)"
+          }
+        }
+      ]
+    },
+    {
+      "name": "text-settings",
+      "caption": "Every text box can be a field filled from data, and can shrink to stay on its lines.",
+      "alt": "The settings of a selected text box: field name, shrink to fit, layer order, font and size.",
+      "path": "/design/a1b2c3d4-0002-4000-8000-000000000002",
+      "steps": [
+        {
+          "click": {
+            "selector": "button[aria-pressed]",
+            "text": "Text"
+          }
+        },
+        {
+          "click": {
+            "text": "Add a heading"
+          }
+        }
+      ],
+      "clip": {
+        "selector": "aside",
+        "text": "Shrink to fit"
+      },
+      "clip_padding": 0
+    },
+    {
+      "name": "export",
+      "caption": "Export one page as a PNG at 2x, every page, or the whole carousel as one PDF.",
+      "alt": "The export menu: carousel PDF, this page and all pages.",
+      "path": "/design/a1b2c3d4-0002-4000-8000-000000000002",
+      "steps": [
+        {
+          "click": {
+            "selector": "button[aria-expanded]",
+            "text": "Export"
+          }
+        }
+      ],
+      "clip": {
+        "selector": ".menu"
+      },
+      "clip_padding": 24
+    },
+    {
+      "name": "templates",
+      "caption": "Start from a template, including the designs you save as your own.",
+      "alt": "The editor's tool rail and templates panel.",
+      "path": "/design/a1b2c3d4-0002-4000-8000-000000000002",
+      "clip": {
+        "selector": "aside",
+        "text": "Click a template to apply"
+      },
+      "clip_padding": 0
+    },
+    {
+      "name": "brand-kit",
+      "caption": "A brand kit keeps your colours, fonts and logos, and applies them to a page in one click.",
+      "alt": "The brand kit panel with a kit's colours, heading and body fonts.",
+      "path": "/design/a1b2c3d4-0002-4000-8000-000000000002",
+      "steps": [
+        {
+          "click": {
+            "selector": "button[aria-pressed]",
+            "text": "Brand"
+          }
+        }
+      ],
+      "clip": {
+        "selector": "aside",
+        "text": "Apply to this page"
+      },
+      "clip_padding": 0
+    },
+    {
+      "name": "announcement",
+      "caption": "Landscape posts at LinkedIn's own size, 1200 by 627.",
+      "alt": "A landscape open-day announcement open in the editor.",
+      "path": "/design/a1b2c3d4-0001-4000-8000-000000000001"
+    }
+  ]
+}
