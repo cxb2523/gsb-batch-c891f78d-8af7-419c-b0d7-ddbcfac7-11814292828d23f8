@@ -50,20 +50,40 @@
       this.canvas_ = canvas;
       this.emglv_ = emglvis();
       this.emsetup_ = false;
+      // Authoritative size state. Everything that needs the current size
+      // (canvas styling, renderer resizes, screenshots) reads these fields,
+      // and only `setCanvasSize` writes them.
+      this.pixel_ratio_ = window.devicePixelRatio || 1;
+      this.logical_width_ = width;
+      this.logical_height_ = height;
+      this.pixel_width_ = Math.floor(width * this.pixel_ratio_);
+      this.pixel_height_ = Math.floor(height * this.pixel_ratio_);
+      // Bumped on every setSize call. Renderer resizes check their token
+      // against the current generation so a stale, late-finishing resize
+      // can never overwrite a newer size.
+      this.resize_generation_ = 0;
+      // Serializes renderer (emglvis) resize work. All resize tasks chain
+      // onto this promise, so they run in request order, never interleaved.
+      this.resize_promise_ = Promise.resolve();
       this.setupCanvas(width, height);
       this.new_stream_callbacks = [];
       // could also have an update_stream_callbacks
       // this.update_stream_callbacks = [];
     }
 
+    // Single writer for the authoritative size state: records the logical
+    // width/height together with the device pixel ratio and derives the
+    // pixel dimensions, then brings the canvas element in sync.
     setCanvasSize(width, height) {
       this.pixel_ratio_ = window.devicePixelRatio || 1;
       this.logical_width_ = width;
       this.logical_height_ = height;
+      this.pixel_width_ = Math.floor(width * this.pixel_ratio_);
+      this.pixel_height_ = Math.floor(height * this.pixel_ratio_);
       this.canvas_.style.width = `${width}px`;
       this.canvas_.style.height = `${height}px`;
-      this.canvas_.width = Math.floor(width * this.pixel_ratio_);
-      this.canvas_.height = Math.floor(height * this.pixel_ratio_);
+      this.canvas_.width = this.pixel_width_;
+      this.canvas_.height = this.pixel_height_;
       console.log(
         `dpr=${this.pixel_ratio_} new canvas sizes: ` +
           `style.width=${this.canvas_.style.width}, ` +
@@ -73,11 +93,63 @@
       );
     }
 
-    async setSize(width, height) {
-      this.setCanvasSize(width, height);
-      var g = await this.emglv_;
+    // Immutable copy of the authoritative size state, safe to hold across
+    // `await` points: a later resize mutates the State's fields but can't
+    // mutate a snapshot handed out earlier.
+    _sizeSnapshot() {
+      return {
+        generation: this.resize_generation_,
+        pixelRatio: this.pixel_ratio_,
+        logicalWidth: this.logical_width_,
+        logicalHeight: this.logical_height_,
+        pixelWidth: this.pixel_width_,
+        pixelHeight: this.pixel_height_,
+      };
+    }
+
+    // Applies one pending renderer resize, but only while it is still the
+    // latest request. An older task that gets scheduled behind newer ones
+    // becomes a no-op, so late results can never clobber the current size.
+    async _resizeRenderer(g, token, width, height) {
+      if (token !== this.resize_generation_) {
+        return;
+      }
       g.resizeWindow(width, height);
       g.sendExposeEvent();
+    }
+
+    // The only public entry point for changing the size. The canvas and the
+    // authoritative state update synchronously here; the renderer update is
+    // chained onto `resize_promise_` so concurrent calls run in order and
+    // only the most recent one reaches the renderer. The post-`display` size
+    // restoration goes through this exact same path.
+    async setSize(width, height) {
+      this.setCanvasSize(width, height);
+      const token = ++this.resize_generation_;
+      const snapshot = this._sizeSnapshot();
+      // The task waits for every previously queued resize, then runs only if
+      // no newer setSize superseded it. Capturing the current chain value in
+      // a local keeps serialization correct even though the field is replaced
+      // on every call.
+      const previous = this.resize_promise_;
+      const result = (async () => {
+        await previous;
+        var g = await this.emglv_;
+        await this._resizeRenderer(
+          g,
+          token,
+          snapshot.logicalWidth,
+          snapshot.logicalHeight
+        );
+      })();
+      // The internal chain must never break: a failed (e.g. superseded or
+      // never-initialized) renderer update is logged and later tasks still
+      // run. The un-caught `result` is returned so direct callers keep the
+      // rejection semantics of an ordinary async function.
+      this.resize_promise_ = result.catch((err) => {
+        console.warn("glvis: renderer resize failed", err);
+      });
+      return result;
     }
 
     setupCanvas(width, height) {
@@ -163,10 +235,7 @@
 
       // make sure the renderer has the desired size even when some data
       // streams command it to change it, which is overriden here
-      await this.setSize(
-        this.logical_width_,
-        this.logical_height_
-      );
+      await this.setSize(this.logical_width_, this.logical_height_);
 
       this.new_stream_callbacks.forEach((f) => f(this));
       this._startVis(g);
@@ -223,7 +292,7 @@
     async loadStream(e) {
       const file = e.target.files[0];
       const data = await new Response(file).text();
-      const extension = file.name.split('.').pop();
+      const extension = file.name.split(".").pop();
       if (["mesh", "vtk", "msh"].includes(extension)) {
         await this.display("mesh\n" + data);
       } else {
@@ -241,8 +310,32 @@
       return g.getHelpString();
     }
 
+    // Runs `read(g, snapshot)` in a fully synchronous critical section once
+    // the size is stable, and returns whatever it returns. The read is
+    // serialized with renderer resizes through the same chain; if a setSize
+    // bumps the generation while we are waiting, the loop retries so the
+    // captured pixels always correspond to the latest size, never an
+    // intermediate one. `read` must be synchronous (both emglvis pixel
+    // accessors are) so no resize can interleave once the section starts.
+    async _captureCurrentPixels(read) {
+      const g = await this.emglv_;
+      for (;;) {
+        const previous = this.resize_promise_;
+        const generation = this.resize_generation_;
+        await previous;
+        if (generation !== this.resize_generation_) {
+          // a newer setSize happened while we waited: take the new chain
+          continue;
+        }
+        // synchronous from here to `return`: without an await, no other task
+        // (and therefore no setCanvasSize/resizeWindow) can interleave
+        const snapshot = this._sizeSnapshot();
+        return read(g, snapshot);
+      }
+    }
+
     // NOTE: the resulting data is just a view and the view will be invalid
-    // after subsequent aclls to `getScreenBuffer` or `getPNGURL` since they
+    // after subsequent calls to `getScreenBuffer` or `getPNGURL` since they
     // all use the same underlying buffer
     async getScreenBuffer(flip_y = false) {
       var g = await this.emglv_;
@@ -250,14 +343,18 @@
     }
 
     async getScreenBufferAsCanvas() {
-      let data = await this.getScreenBuffer(true);
+      const captured = await this._captureCurrentPixels((g, size) => ({
+        data: g.getScreenBuffer(true),
+        size: size,
+      }));
       // idk why we need this but the `ImageData` ctor complains
       // when a Uint8Array is passed
-      let clamped_data = new Uint8ClampedArray(data);
-      const w = this.canvas_.width;
-      const h = this.canvas_.height;
+      let clamped_data = new Uint8ClampedArray(captured.data);
+      const w = captured.size.pixelWidth;
+      const h = captured.size.pixelHeight;
       let imdata = new ImageData(clamped_data, w, h);
       let can = document.createElement("canvas");
+      // The returned canvas must match the current pixel dimensions exactly.
       can.width = w;
       can.height = h;
       let ctx = can.getContext("2d");
@@ -266,8 +363,10 @@
     }
 
     async getPNGAsB64() {
-      let g = await this.emglv_;
-      const data = g.getPNGByteArray();
+      // Encode inside the resize-serialized section so the PNG always
+      // reflects the current size and a resize during a screenshot forces a
+      // retry with the latest dimensions.
+      const data = await this._captureCurrentPixels((g) => g.getPNGByteArray());
       if (data === null) {
         throw "png data is null";
       }

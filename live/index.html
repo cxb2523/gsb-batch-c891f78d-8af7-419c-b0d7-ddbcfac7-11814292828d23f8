@@ -1178,7 +1178,13 @@
           return `${proto}://${this.socketHost}${port}`;
         },
         updateCanvasSize: function () {
-          [w, h] = windowDim();
+          // resize/orientationchange/fullscreenchange can fire before the
+          // State has been constructed; State itself is the single source of
+          // truth for size and serializes/stales-guards consecutive calls.
+          if (this.glv === null || this.glv === undefined) {
+            return;
+          }
+          const [w, h] = windowDim();
           this.glv.setSize(w, h);
         },
         loadUrl: async function (url, keys) {

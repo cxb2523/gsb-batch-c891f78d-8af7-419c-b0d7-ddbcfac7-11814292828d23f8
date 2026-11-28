@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>GLVis State size-state tests (browser)</title>
+    <style>
+      body {
+        font-family: monospace;
+        margin: 16px;
+      }
+      .pass {
+        color: green;
+      }
+      .fail {
+        color: red;
+        font-weight: bold;
+      }
+      pre {
+        background: #f4f4f4;
+        padding: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>GLVis State size-state tests (browser, mocked canvas + emglvis)</h2>
+    <p>
+      These exercise the real <code>src/index.js</code> State class with a mock
+      emglvis module, including the resize / orientationchange /
+      fullscreenchange event flow used by <code>live/index.html</code>'s
+      <code>updateCanvasSize</code>.
+    </p>
+    <pre id="log"></pre>
+
+    <!-- define the emglvis mock before the library loads -->
+    <script>
+      // Mock of the emscripten module that src/glvis.js would provide.
+      function makeMockEmglvis() {
+        const log = { resizeWindow: [], expose: 0 };
+        const g = {
+          _size: { width: 1, height: 1 },
+          StringArray: class {
+            push_back() {}
+            delete() {}
+          },
+          setKeyboardListeningElementId() {},
+          setCanvasId() {},
+          resizeWindow(w, h) {
+            log.resizeWindow.push([w, h]);
+            this._size = { width: w, height: h };
+          },
+          sendExposeEvent() {
+            log.expose += 1;
+          },
+          iterVisualization() {},
+          displayStream() {
+            return 0;
+          },
+          updateStream() {
+            return 0;
+          },
+          displayParallelStreams() {
+            return 0;
+          },
+          updateParallelStreams() {
+            return 0;
+          },
+          processKey() {},
+          processKeys() {},
+          getHelpString() {
+            return "help";
+          },
+          getScreenBuffer() {
+            const w = this._size.width;
+            const h = this._size.height;
+            return new Uint8Array(w * h * 4);
+          },
+          getPNGByteArray() {
+            const payload = `PNG:${this._size.width}x${this._size.height}:`;
+            const bytes = new Uint8Array(payload.length);
+            for (let i = 0; i < payload.length; i++) {
+              bytes[i] = payload.charCodeAt(i);
+            }
+            return bytes;
+          },
+        };
+        return { g, log };
+      }
+      const mockInstance = makeMockEmglvis();
+      // UMD branch in index.js picks root["glvis"] as its emglvis argument
+      window.glvis = function emglvis() {
+        return Promise.resolve(mockInstance.g);
+      };
+    </script>
+
+    <!-- the real library under test -->
+    <script src="../../src/index.js"></script>
+
+    <script>
+      const logEl = document.getElementById("log");
+      let passed = 0;
+      let failed = 0;
+
+      function record(ok, name, detail) {
+        if (ok) {
+          passed += 1;
+        } else {
+          failed += 1;
+        }
+        const line = document.createElement("div");
+        line.className = ok ? "pass" : "fail";
+        line.textContent = `${ok ? "PASS" : "FAIL"}  ${name}${
+          detail ? " — " + detail : ""
+        }`;
+        logEl.appendChild(line);
+      }
+
+      function assertEqual(actual, expected, msg) {
+        if (actual !== expected) {
+          throw new Error(
+            `${msg}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(
+              actual
+            )}`
+          );
+        }
+      }
+
+      function newDiv() {
+        const div = document.createElement("div");
+        div.id = "glvis-div-" + Math.random().toString(36).slice(2);
+        document.body.appendChild(div);
+        return div;
+      }
+
+      // Replicates live/index.html's updateCanvasSize body plus its event
+      // wiring, including the new pre-initialization guard.
+      function mountWithEvents() {
+        const app = { glv: null };
+        function windowDim() {
+          return [
+            document.documentElement.clientWidth,
+            document.documentElement.clientHeight,
+          ];
+        }
+        app.updateCanvasSize = function () {
+          if (app.glv === null || app.glv === undefined) {
+            return;
+          }
+          const [w, h] = windowDim();
+          app.glv.setSize(w, h);
+        };
+        ["resize", "orientationchange", "fullscreenchange"].forEach((evt) =>
+          window.addEventListener(evt, () => app.updateCanvasSize())
+        );
+        return app;
+      }
+
+      function fire(eventName) {
+        window.dispatchEvent(new Event(eventName));
+      }
+
+      async function run() {
+        try {
+          // 1. events before State construction must not throw / write back
+          const app = mountWithEvents();
+          let preInitError = null;
+          try {
+            fire("resize");
+            fire("orientationchange");
+            fire("fullscreenchange");
+          } catch (e) {
+            preInitError = e;
+          }
+          record(
+            preInitError === null,
+            "events before initialization do not error",
+            preInitError && preInitError.message
+          );
+
+          // 2. after construction, a resize event drives setSize to window dims
+          app.glv = new glvis.State(newDiv(), 1, 1);
+          const [ww, wh] = [
+            document.documentElement.clientWidth,
+            document.documentElement.clientHeight,
+          ];
+          fire("resize");
+          await new Promise((r) => setTimeout(r, 0));
+          const base = mockInstance.log.resizeWindow.length;
+          assertEqual(
+            app.glv.logical_width_,
+            ww,
+            "event-driven logical width"
+          );
+          assertEqual(
+            app.glv.logical_height_,
+            wh,
+            "event-driven logical height"
+          );
+          record(true, "resize event updates State to window dimensions");
+
+          // 3. a burst of events keeps only the latest size
+          app.glv.setSize(200, 200);
+          app.glv.setSize(210, 210);
+          app.glv.setSize(220, 220);
+          await new Promise((r) => setTimeout(r, 0));
+          assertEqual(app.glv.logical_width_, 220, "burst final width");
+          const calls = mockInstance.log.resizeWindow;
+          const recent = calls.slice(base);
+          const allLatest = recent.every((c) => c[0] === 220);
+          record(
+            allLatest,
+            "consecutive events only apply the latest size",
+            JSON.stringify(recent)
+          );
+
+          // 4. screenshot matches current pixel size
+          const can = await app.glv.getScreenBufferAsCanvas();
+          record(
+            can.width === app.glv.pixel_width_ &&
+              can.height === app.glv.pixel_height_,
+            "screenshot canvas matches current pixel dimensions",
+            `got ${can.width}x${can.height}, state ${app.glv.pixel_width_}x${app.glv.pixel_height_}`
+          );
+
+          // 5. fullscreenchange after init also flows through setSize
+          const before = mockInstance.log.resizeWindow.length;
+          fire("fullscreenchange");
+          await new Promise((r) => setTimeout(r, 0));
+          record(
+            mockInstance.log.resizeWindow.length > before,
+            "fullscreenchange triggers a renderer resize"
+          );
+        } catch (e) {
+          record(false, "unexpected exception", e.message);
+        }
+        const summary = document.createElement("div");
+        summary.textContent = `\n${passed} passed, ${failed} failed`;
+        summary.style.fontWeight = "bold";
+        logEl.appendChild(summary);
+      }
+
+      run();
+    </script>
+  </body>
+</html>
