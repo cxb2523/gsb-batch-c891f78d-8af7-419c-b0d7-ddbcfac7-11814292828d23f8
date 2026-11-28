@@ -875,6 +875,17 @@
           var webViewIframe = null;
           var storedScripts = [];
           var webviewDomLoaded = false;
+          // Each successful webViewOpen() starts a new independent session.
+          // The id is captured by that session's callbacks so stale callbacks
+          // from a previous iframe (e.g. a late DOMContentLoaded) can never
+          // touch the current session.
+          var webViewSessionId = 0;
+          // Per-session window "message" listener. Registered with
+          // addEventListener so it can be removed again on close (window
+          // .onmessage cannot be scoped to one session and previously leaked
+          // across sessions).
+          var webViewMessageHandler = null;
+          var webViewContentElement = null;
           async function isUrlFound(url) {
             try {
               const response = await fetch(url, {
@@ -896,16 +907,36 @@
           }
 
           function postStored() {
-            for (var i = 0; i < storedScripts.length; i++) {
-              webViewIframe.contentWindow.postMessage(
-                "eval:" + storedScripts[i],
+            // Snapshot both the iframe and the queue: once teardown starts
+            // the globals may already point at a different session, and
+            // stored scripts belong to the session that just finished
+            // loading, never to a newly opened one.
+            var iframe = webViewIframe;
+            var scripts = storedScripts;
+            storedScripts = [];
+            if (iframe == null) {
+              return;
+            }
+            for (var i = 0; i < scripts.length; i++) {
+              iframe.contentWindow.postMessage(
+                "eval:" + scripts[i],
                 "*",
               );
             }
-            storedScripts = [];
           }
 
-          function onWebviewDomContentLoaded() {
+          function onWebviewDomContentLoaded(event, sessionId, sessionIframe) {
+            // Ignore load callbacks belonging to a session that has been
+            // replaced or closed. DOMContentLoaded fires on the iframe's
+            // document, so check the event's document rather than its
+            // (window) currentTarget.
+            if (
+              sessionId !== webViewSessionId ||
+              sessionIframe !== webViewIframe ||
+              event.target !== sessionIframe.contentWindow.document
+            ) {
+              return;
+            }
             webviewDomLoaded = true;
             postStored();
           }
@@ -918,18 +949,34 @@
             webViewPostMessage(`error|${type}|${message}`);
           }
 
+          // Tears down the current session completely: detaches its message
+          // listener, removes the iframe from the DOM and drops every script
+          // still queued for it.
+          function tearDownWebViewSession() {
+            if (webViewMessageHandler != null) {
+              window.removeEventListener("message", webViewMessageHandler);
+              webViewMessageHandler = null;
+            }
+            if (webViewIframe != null) {
+              var content =
+                webViewContentElement ||
+                document.getElementById("webview_content");
+              if (content && content.contains(webViewIframe)) {
+                content.removeChild(webViewIframe);
+              }
+              webViewIframe = null;
+            }
+            // Scripts queued for the closed session must never leak into the
+            // next one.
+            storedScripts = [];
+            webviewDomLoaded = false;
+          }
+
           function webViewClose() {
             try {
               var content = document.getElementById("webview_content");
               content.style.display = "none";
-              if (content.contains(webViewIframe)) {
-                webviewDomLoaded = false;
-                webViewIframe.contentWindow.removeEventListener(
-                  "DOMContentLoaded",
-                  onWebviewDomContentLoaded,
-                );
-                content.removeChild(webViewIframe);
-              }
+              tearDownWebViewSession();
               setTimeout(function () {
                 Module.ccall("set_game_focus", "v", ["number"], [true]);
               }, 100);
@@ -942,27 +989,49 @@
             try {
               let arr = readLocalFile(path);
               let html = new TextDecoder("utf-8").decode(arr);
-              if (webViewIframe == null) {
-                window.onmessage = function (e) {
-                  webViewPostMessage(e.data);
-                };
+              // A fast open while another session is still alive must replace
+              // it entirely instead of leaving its iframe, listener or queued
+              // scripts around.
+              if (webViewIframe != null) {
+                tearDownWebViewSession();
               }
+              var content = document.getElementById("webview_content");
+              webViewContentElement = content;
+              var sessionId = ++webViewSessionId;
+              var sessionIframe = document.createElement("iframe");
+              var messageHandler = function (e) {
+                // Only messages from this session's iframe are forwarded to
+                // the game.
+                if (e.source !== sessionIframe.contentWindow) {
+                  return;
+                }
+                webViewPostMessage(e.data);
+              };
+              webViewMessageHandler = messageHandler;
+              window.addEventListener("message", messageHandler);
+
               html = html.replace("common.js", `webapp/view_common.js`);
               html = html.replace("common.css", `webapp/view_common.css`);
-              var content = document.getElementById("webview_content");
               content.style.display = "block";
-              webViewIframe = document.createElement("iframe");
-              webViewIframe.classList.add("webview");
-              webViewIframe.allowtransparency = true;
-              content.appendChild(webViewIframe);
-              webViewIframe.contentWindow.document.open();
+              sessionIframe.classList.add("webview");
+              sessionIframe.allowtransparency = true;
+              content.appendChild(sessionIframe);
+              webViewIframe = sessionIframe;
+              storedScripts = [];
               webviewDomLoaded = false;
-              webViewIframe.contentWindow.addEventListener(
+              sessionIframe.contentWindow.document.open();
+              sessionIframe.contentWindow.addEventListener(
                 "DOMContentLoaded",
-                onWebviewDomContentLoaded,
+                function (event) {
+                  onWebviewDomContentLoaded(
+                    event,
+                    sessionId,
+                    sessionIframe,
+                  );
+                },
               );
-              webViewIframe.contentWindow.document.write(html);
-              webViewIframe.contentWindow.document.close();
+              sessionIframe.contentWindow.document.write(html);
+              sessionIframe.contentWindow.document.close();
             } catch (err) {
               webViewError("unknown", err);
             }
@@ -970,8 +1039,14 @@
 
           function webViewExecuteJS(jsString) {
             try {
-              if (!webviewDomLoaded) {
-                storedScripts.push(jsString);
+              if (webViewIframe == null || !webviewDomLoaded) {
+                // No active/loaded session: remember the script for the
+                // current session only. With no session at all there is
+                // nowhere to deliver it, so do not let it accumulate for a
+                // future, unrelated session.
+                if (webViewIframe != null) {
+                  storedScripts.push(jsString);
+                }
               } else {
                 webViewIframe.contentWindow.postMessage(
                   "eval:" + jsString,
