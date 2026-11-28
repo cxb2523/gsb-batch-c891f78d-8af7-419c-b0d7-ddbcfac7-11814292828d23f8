@@ -81,9 +81,13 @@ export function commitErasing(
 
 export async function eraseObject(
   object: fabric.FabricObject,
-  source: fabric.Path
+  source: fabric.Path,
+  signal?: AbortSignal
 ) {
   const clone = await source.clone();
+  if (signal?.aborted) {
+    throw new DOMException('Erasing was aborted', 'AbortError');
+  }
   fabric.util.sendObjectToPlane(clone, undefined, object.calcTransformMatrix());
   commitErasing(object, clone);
   return clone;
@@ -92,9 +96,13 @@ export async function eraseObject(
 export async function eraseCanvasDrawable(
   object: fabric.FabricObject,
   vpt: fabric.TMat2D | undefined,
-  source: fabric.Path
+  source: fabric.Path,
+  signal?: AbortSignal
 ) {
   const clone = await source.clone();
+  if (signal?.aborted) {
+    throw new DOMException('Erasing was aborted', 'AbortError');
+  }
   const d =
     vpt &&
     object.translateToOriginPoint(
@@ -455,40 +463,100 @@ export class EraserBrush extends fabric.PencilBrush {
     return path;
   }
 
-  async commit({
-    path,
-    targets,
-  }: EventDetailMap['end']): Promise<Map<fabric.FabricObject, fabric.Path>> {
-    return new Map(
-      await Promise.all([
-        ...targets.map(async (object) => {
-          return [object, await eraseObject(object, path)] as const;
-        }),
-        ...(
-          [
-            [
-              this.canvas.backgroundImage,
-              !this.canvas.backgroundVpt
-                ? this.canvas.viewportTransform
-                : undefined,
-            ],
-            [
-              this.canvas.overlayImage,
-              !this.canvas.overlayVpt
-                ? this.canvas.viewportTransform
-                : undefined,
-            ],
-          ] as const
-        )
-          .filter(([object]) => !!object?.erasable)
-          .map(async ([object, vptFlag]) => {
-            return [
-              object,
-              await eraseCanvasDrawable(object as FabricObject, vptFlag, path),
-            ] as [fabric.FabricObject, fabric.Path];
-          }),
-      ])
+  /**
+   * Applies the eraser path to every target **atomically**:
+   * all clones are prepared first and the clipping paths are mutated in a
+   * single synchronous block afterwards. If the preparation of any target
+   * fails (or `signal` aborts) nothing is applied, so no object is ever left
+   * half-erased.
+   */
+  async commit(
+    {
+      path,
+      targets,
+    }: EventDetailMap['end'],
+    signal?: AbortSignal
+  ): Promise<Map<fabric.FabricObject, fabric.Path>> {
+    const drawables = (
+      [
+        [
+          this.canvas.backgroundImage,
+          !this.canvas.backgroundVpt
+            ? this.canvas.viewportTransform
+            : undefined,
+        ],
+        [
+          this.canvas.overlayImage,
+          !this.canvas.overlayVpt
+            ? this.canvas.viewportTransform
+            : undefined,
+        ],
+      ] as const
+    ).filter(
+      (
+        entry
+      ): entry is readonly [fabric.FabricObject, fabric.TMat2D | undefined] =>
+        !!entry[0]?.erasable
     );
+
+    // phase 1 — prepare every clone/plane transform. No object is mutated
+    // here, so a failure or an abort rejects cleanly with the tree untouched.
+    const prepared = await Promise.all([
+      ...targets.map(async (object) => {
+        const clone = await path.clone();
+        if (signal?.aborted) {
+          throw new DOMException('Erasing was aborted', 'AbortError');
+        }
+        fabric.util.sendObjectToPlane(
+          clone,
+          undefined,
+          object.calcTransformMatrix()
+        );
+        return () => {
+          commitErasing(object, clone);
+          return [object, clone] as const;
+        };
+      }),
+      ...drawables.map(async ([object, vptFlag]) => {
+        const clone = await path.clone();
+        if (signal?.aborted) {
+          throw new DOMException('Erasing was aborted', 'AbortError');
+        }
+        const d =
+          vptFlag &&
+          object.translateToOriginPoint(
+            new fabric.Point(),
+            object.originX,
+            object.originY
+          );
+        fabric.util.sendObjectToPlane(
+          clone,
+          undefined,
+          d
+            ? fabric.util.multiplyTransformMatrixArray([
+                [1, 0, 0, 1, d.x, d.y],
+                // apply vpt from center of drawable
+                vptFlag,
+                [1, 0, 0, 1, -d.x, -d.y],
+                object.calcTransformMatrix(),
+              ])
+            : object.calcTransformMatrix()
+        );
+        return () => {
+          commitErasing(object as FabricObject, clone);
+          return [object as FabricObject, clone] as const;
+        };
+      }),
+    ]);
+
+    if (signal?.aborted) {
+      throw new DOMException('Erasing was aborted', 'AbortError');
+    }
+
+    // phase 2 — apply synchronously. `commitErasing` only mutates in-memory
+    // clip paths (no async work, no I/O), so the whole block cannot fail
+    // halfway; the commit is all-or-nothing.
+    return new Map(prepared.map((apply) => apply()));
   }
 
   /**

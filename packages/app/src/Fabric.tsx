@@ -1,6 +1,6 @@
-import { EraserBrush } from '@erase2d/fabric';
+import { ErasePipeline, EraserBrush } from '@erase2d/fabric';
 import * as fabric from 'fabric';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { Canvas } from '../src/Canvas';
 import { useIsTransparentWorker } from '../src/useIsTransparentWorker';
 import { useStore } from './Store';
@@ -8,6 +8,14 @@ import { useStore } from './Store';
 export default function FabricPage() {
   const { canvas: ref, tool, removeFullyErased, setActiveObject } = useStore();
   const isTransparent = useIsTransparentWorker();
+  /**
+   * One serial/cancelable commit→detect→remove chain per canvas.
+   * Survives tool changes (so pending chains can be canceled explicitly)
+   * and is disposed together with the canvas.
+   */
+  const pipelineRef = useRef<ErasePipeline | null>(null);
+  const workerRef = useRef<typeof isTransparent>(isTransparent);
+  workerRef.current = isTransparent;
 
   const onLoad = useCallback(
     (canvas: fabric.Canvas) => {
@@ -173,6 +181,28 @@ export default function FabricPage() {
     );
   }, [ref, tool]);
 
+  // create (and dispose) the pipeline together with the canvas
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) {
+      return;
+    }
+    const pipeline = new ErasePipeline(canvas);
+    pipelineRef.current = pipeline;
+    return () => {
+      // unmount: abort every pending detection; no stale removal may land
+      pipeline.dispose();
+      pipelineRef.current = null;
+    };
+  }, [ref]);
+
+  // switching tools invalidates any chain that has not finished yet
+  useEffect(() => {
+    const pipeline = pipelineRef.current;
+    pipeline?.cancel();
+    return () => pipeline?.cancel();
+  }, [tool]);
+
   useEffect(() => {
     const canvas = ref.current;
     if (
@@ -184,23 +214,36 @@ export default function FabricPage() {
       return;
     }
     const eraser = canvas.freeDrawingBrush;
-    return eraser.on('end', async (e) => {
-      e.preventDefault();
-      const res = await eraser.commit(e.detail);
-      console.log(res);
-      const transparent = await Promise.all(
-        e.detail.targets.map(
-          async (target) => [target, await isTransparent(target)] as const,
-        ),
-      );
-      const fullyErased = transparent
-        .filter(([, transparent]) => transparent)
-        .map(([object]) => object);
-      fullyErased.forEach((object) => (object.parent || canvas).remove(object));
-      canvas.requestRenderAll();
-      fullyErased.length &&
-        console.log('Removed the following fully erased objects', fullyErased);
+    const pipeline = pipelineRef.current;
+
+    // a new stroke supersedes whatever is still in flight: its commit and
+    // its detections are aborted and their results can never remove anything
+    const offStart = eraser.on('start', () => {
+      pipeline?.cancel();
     });
+
+    const offEnd = eraser.on('end', (e) => {
+      // stop the brush from committing itself; the pipeline owns the
+      // atomic commit → detection → removal chain
+      e.preventDefault();
+      const { path, targets } = e.detail;
+      if (!targets.length) {
+        return;
+      }
+      pipeline?.run({
+        targets,
+        commit: (signal) => eraser.commit({ path, targets }, signal),
+        // worker (re)creation, timeout and main-thread fallback live in the
+        // hook; the pipeline only supplies its cancelation signal
+        check: (object, signal) =>
+          workerRef.current(object, signal),
+      });
+    });
+
+    return () => {
+      offStart();
+      offEnd();
+    };
   }, [ref, tool, removeFullyErased]);
 
   useEffect(() => {

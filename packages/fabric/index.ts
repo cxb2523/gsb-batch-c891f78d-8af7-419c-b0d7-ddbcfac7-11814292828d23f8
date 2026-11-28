@@ -8,4 +8,19 @@ export {
   type ErasingEvent,
   type ErasingEventType,
 } from './src/EraserBrush.js';
-export { isTransparent } from './src/isTransparent.js';
+export {
+  ErasePipeline,
+  type CommitFn,
+  type EraseChainOptions,
+  type EraseChainOutcome,
+  type EraseCommitResult,
+} from './src/ErasePipeline.js';
+export {
+  DEFAULT_TRANSPARENCY_TIMEOUT,
+  isImageDataTransparent,
+  isTransparent,
+  snapshotObject,
+  TransparencyAbortError,
+  TransparencyUnavailableError,
+  type IsTransparentOptions,
+} from './src/isTransparent.js';

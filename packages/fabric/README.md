@@ -73,6 +73,47 @@ canvas.freeDrawingBrush = eraser;
 canvas.isDrawingMode = true;
 ```
 
+### Removing fully-erased objects safely
+
+Erasing is committed asynchronously while transparency detection rasterizes
+objects offscreen. Doing both ad-hoc (e.g. directly in the `end` handler)
+races the two operations and leaves worker requests without cancelation.
+`ErasePipeline` makes the whole `commit → transparency detection → removal`
+flow **serial and cancelable** per canvas:
+
+```typescript
+import { ErasePipeline, EraserBrush } from '@erase2d/fabric';
+
+const pipeline = new ErasePipeline(canvas);
+
+eraser.on('start', () => pipeline.cancel()); // a new stroke supersedes old work
+eraser.on('end', (e) => {
+  e.preventDefault(); // the pipeline owns the commit
+  const { path, targets } = e.detail;
+  pipeline.run({
+    targets,
+    // commit is atomic: it applies all targets or rejects leaving none mutated
+    commit: (signal) => eraser.commit({ path, targets }, signal),
+    // optional: route detection through your own (worker) checker
+    check: (object, signal) => isTransparent(object, worker, { signal }),
+  });
+});
+
+// switching tools / unmounting:
+pipeline.cancel();  // abort pending detections; stale results never remove
+pipeline.dispose(); // also mark the pipeline unusable
+```
+
+Guarantees:
+
+- chains run one at a time, so a detection never snapshots a clipping state
+  that is still being committed;
+- `cancel()` (new stroke, tool switch, unmount) invalidates every chain that
+  has not removed anything yet — late worker replies are ignored;
+- a terminated or unresponsive worker falls back to a main-thread scan
+  (configurable timeout, see `isTransparent`) instead of hanging forever;
+- a failed commit removes nothing, so objects are never left half-erased.
+
 Refer to the [example app](../app/pages/index.tsx) for in depth usage.
 
 ## Sponsors
