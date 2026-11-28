@@ -91,6 +91,7 @@ export { asSource, isWgslShader, shader } from './shader';
 // ---- Vertex formats + vertex input interface -------------------------------------------------
 export * from './vertex-format';
 export * from './vertex-interface';
+export * from './vertex-layout';
 export type {
     WgslAtomic,
     WgslDataType,

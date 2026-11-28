@@ -28,12 +28,17 @@ export { attrs, decls, types } from './shaders';
 
 export type {
     VertexArrayKind,
+    VertexAttributeLayoutOptions,
+    VertexBufferSlotLayout,
     VertexComponentType,
     VertexFormatInfo,
     VertexInputAttribute,
     VertexInputBuiltin,
     VertexInputBuiltinName,
     VertexInputInterface,
+    VertexLayout,
+    VertexLayoutAttribute,
+    VertexLayoutOptions,
 } from './shaders';
 
 export {
@@ -43,4 +48,5 @@ export {
     VERTEX_INPUT_BUILTINS,
     vertexFormatInfo,
     vertexInput,
+    vertexLayout,
 } from './shaders';
