@@ -1,9 +1,10 @@
 import '@/views/css/discover.css';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { type ReelPayload, nextIndex } from '../../../discover/model.js';
 import { useAutoHeight } from '../../hooks.js';
 import { ICON, coverArt } from '../cover.js';
 import { Icon } from '../Icon.js';
+import { createGuardedTimer } from '../player/guardedTimer.js';
 import { PreviewPlayerLazy } from './PreviewPlayerLazy.js';
 import { Credits, FilmMeta, ModelContext, Topbar, WatchButton } from './shared.js';
 
@@ -16,6 +17,11 @@ const MAX_FAILURES_IN_A_ROW = 3; // then the reel stops: the host is probably bl
  * running while the user chats. Each preview ends on a hand-off to the full
  * film; after a short beat the reel moves to the next one, and it stops after
  * the last.
+ *
+ * The auto-advance runs through a guarded timer: a manual switch, turning
+ * autoplay off, a replay or an unmount retires the pending scheduling, and a
+ * callback that the clock already queued checks its generation before it
+ * moves the index, so the reel can never jump on a timer that was cancelled.
  */
 export function TrailerReel({ payload, licenseKey }: { payload?: ReelPayload; licenseKey: string }) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -25,14 +31,16 @@ export function TrailerReel({ payload, licenseKey }: { payload?: ReelPayload; li
   // Whether the current preview is showing its end or error card, i.e. waiting to move on.
   const [waiting, setWaiting] = useState(false);
   const failures = useRef(0); // previews in a row that could not play
-  const advanceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  // One timer for the component's whole life; its generation guard makes every
+  // reschedule/cancel safe, and dispose covers the unmount.
+  const advanceTimer = useMemo(() => createGuardedTimer(), []);
+  useEffect(() => () => advanceTimer.dispose(), [advanceTimer]);
 
   const films = payload?.films ?? [];
   const film = films[index];
 
-  useEffect(() => () => clearTimeout(advanceTimer.current), []);
-
-  const cancelAdvance = () => clearTimeout(advanceTimer.current);
+  const cancelAdvance = () => advanceTimer.cancel();
   const goTo = (i: number) => {
     if (i === index) {
       return; // already playing: the card's own Replay restarts it
@@ -49,13 +57,14 @@ export function TrailerReel({ payload, licenseKey }: { payload?: ReelPayload; li
    * a panel left open must not keep doing that forever.
    */
   const scheduleAdvance = (auto: boolean) => {
-    cancelAdvance();
     const last = index >= films.length - 1;
     if (auto && !last && failures.current < MAX_FAILURES_IN_A_ROW) {
-      advanceTimer.current = setTimeout(() => {
+      advanceTimer.schedule(ADVANCE_DELAY_MS, () => {
         setWaiting(false);
         setIndex(i => i + 1);
-      }, ADVANCE_DELAY_MS);
+      });
+    } else {
+      cancelAdvance();
     }
   };
   // A finished preview and one that cannot play here both move the reel on, so a

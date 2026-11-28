@@ -25,7 +25,7 @@ export const GENRES = ['Fantasy', 'Sci-fi', 'Comedy', 'Action', 'Drama'] as cons
 export const QUERY_MAX_CHARS = 100;
 
 /** Playback this far before a preview window's start still counts as inside it (keyframe alignment). */
-const PREVIEW_SLACK_SEC = 1;
+export const PREVIEW_SLACK_SEC = 1;
 export type Genre = (typeof GENRES)[number];
 
 /**

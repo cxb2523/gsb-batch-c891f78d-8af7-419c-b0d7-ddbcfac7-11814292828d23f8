@@ -4,6 +4,7 @@ import 'bitmovin-player-ui/dist/css/bitmovinplayer-ui.css';
 import { useEffect, useRef, useState } from 'react';
 import type { Title } from '../../catalog.js';
 import '../utils/routeWindowOpenToHost.js';
+import { createManagedSession } from './player/managedPlayerSession.js';
 
 export type PlayerStatus = { state: 'loading' } | { state: 'ready' } | { state: 'error'; detail: string };
 
@@ -26,6 +27,11 @@ export interface BitmovinPlayerProps {
  *
  * Streams are fetched directly. Every origin the catalog uses is allow-listed
  * by the view CSP and answers with CORS, so no segment proxy is needed.
+ *
+ * All in-flight work belongs to a single {@link createManagedSession}: on
+ * unmount or on a switch of source the load is unloaded, its deadline cleared
+ * and every event unbound, so a late Ready/Error/Cast callback from the old
+ * player cannot update the new interface.
  */
 export function BitmovinPlayer({ title, licenseKey, onStatus, onPlayerReady, onCast }: BitmovinPlayerProps) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -33,7 +39,6 @@ export function BitmovinPlayer({ title, licenseKey, onStatus, onPlayerReady, onC
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
     setLoading(true);
     setError(null);
     onStatus?.({ state: 'loading' });
@@ -72,39 +77,37 @@ export function BitmovinPlayer({ title, licenseKey, onStatus, onPlayerReady, onC
     player.setVideoElement(video);
 
     const uiManager = UIFactory.buildUI(player);
+    const session = createManagedSession(player, { timeoutMs: LOAD_TIMEOUT_MS });
 
     const reportCast = (device?: string) => {
-      if (cancelled) {
-        return;
-      }
       try {
         onCast?.({ available: player.isCastAvailable(), casting: player.isCasting(), device });
       } catch {
         /* ignore */
       }
     };
-    player.on(PlayerEvent.Ready, () => {
-      if (cancelled) {
-        return;
-      }
+    // The session unbinds every handler on teardown, so none of these can fire
+    // against an unmounted stage or a different title.
+    session.bind(PlayerEvent.Ready, () => {
       setLoading(false);
       onStatus?.({ state: 'ready' });
       onPlayerReady?.(player);
       reportCast();
     });
-    player.on(PlayerEvent.Error, e => {
-      const detail = `Error ${e.code}: ${e.message ?? 'playback failed'}`;
-      if (!cancelled) {
-        setError(detail);
-        onStatus?.({ state: 'error', detail });
-      }
+    session.bind(PlayerEvent.Error, e => {
+      const err = e as { code?: unknown; message?: string };
+      const detail = `Error ${String(err.code)}: ${err.message ?? 'playback failed'}`;
+      setError(detail);
+      onStatus?.({ state: 'error', detail });
     });
     // Real cast lifecycle from the player's Cast module.
-    player.on(PlayerEvent.CastAvailable, () => reportCast());
-    player.on(PlayerEvent.CastStart, () => reportCast());
-    player.on(PlayerEvent.CastStarted, e => reportCast(e.deviceName));
-    player.on(PlayerEvent.CastStopped, () => reportCast());
-    player.on(PlayerEvent.CastWaitingForDevice, e => reportCast(e.castPayload.deviceName));
+    session.bind(PlayerEvent.CastAvailable, () => reportCast());
+    session.bind(PlayerEvent.CastStart, () => reportCast());
+    session.bind(PlayerEvent.CastStarted, e => reportCast((e as { deviceName?: string }).deviceName));
+    session.bind(PlayerEvent.CastStopped, () => reportCast());
+    session.bind(PlayerEvent.CastWaitingForDevice, e =>
+      reportCast((e as { castPayload?: { deviceName?: string } }).castPayload?.deviceName),
+    );
 
     const source: SourceConfig = { title: title.title };
     if (title.stream.type === 'hls') {
@@ -116,37 +119,27 @@ export function BitmovinPlayer({ title, licenseKey, onStatus, onPlayerReady, onC
       Object.assign(source, title.sourceConfig);
     }
 
-    let loadTimer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, rej) => {
-      loadTimer = setTimeout(
-        () => rej(new Error(`player.load() timeout after ${LOAD_TIMEOUT_MS / 1000}s`)),
-        LOAD_TIMEOUT_MS,
-      );
+    void session.load(source).then(result => {
+      if (result.status === 'superseded' || session.disposed) {
+        return; // unmounted or switched source: this stage no longer exists
+      }
+      if (result.status === 'error') {
+        setError(result.error.message);
+        onStatus?.({ state: 'error', detail: result.error.message });
+        return;
+      }
+      // Start muted playback ourselves so the play() promise is ours to catch.
+      // In a sandbox that blocks even muted autoplay (e.g. the local dev
+      // playground) the rejection is benign; the user can press play.
+      player.play().catch(() => {
+        /* ignore */
+      });
     });
-    Promise.race([player.load(source), timeout])
-      .then(() => {
-        // Start muted playback ourselves so the play() promise is ours to catch.
-        // In a sandbox that blocks even muted autoplay (e.g. the local dev
-        // playground) the rejection is benign; the user can press play.
-        if (cancelled) {
-          return;
-        }
-        player.play().catch(() => {
-          /* ignore */
-        });
-      })
-      .catch((e: unknown) => {
-        const detail = e instanceof Error ? e.message : String(e);
-        if (!cancelled) {
-          setError(detail);
-          onStatus?.({ state: 'error', detail });
-        }
-      })
-      .finally(() => clearTimeout(loadTimer));
 
     return () => {
-      cancelled = true;
-      clearTimeout(loadTimer);
+      // One teardown, in one place: retire the load deadline, unbind the
+      // events and unload the in-flight source before destroying the player.
+      session.dispose();
       uiManager.release();
       container.remove();
       void player.destroy().catch(() => {});

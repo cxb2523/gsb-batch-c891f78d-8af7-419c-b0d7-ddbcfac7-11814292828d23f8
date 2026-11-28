@@ -317,10 +317,15 @@ function PlayerView({ p, onBack, onPlay }: { p: PlayerPayload; onBack: () => voi
 
   useAutoHeight(rootRef);
 
-  // reset cast state when the title changes (player remounts)
+  // Reset everything the previous title left behind when the title changes:
+  // the Cast button state and the handle its click uses. The player itself is
+  // remounted via key={t.id}, so the old instance's late Cast/Ready/Error
+  // callbacks are retired with its session and cannot land on the new stage.
+  const titleId = t.id;
   useEffect(() => {
+    playerRef.current = null;
     setCast({ available: false, casting: false });
-  }, [t.id]);
+  }, [titleId]);
 
   const castLabel = cast.casting
     ? `Casting${cast.device ? ` · ${cast.device}` : ''}`
@@ -351,6 +356,7 @@ function PlayerView({ p, onBack, onPlay }: { p: PlayerPayload; onBack: () => voi
         <Topbar brand={p.brand} />
         <div className="player-shell">
           <BitmovinPlayerLazy
+            key={titleId}
             title={t}
             licenseKey={p.licenseKey}
             onPlayerReady={pl => {

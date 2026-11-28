@@ -2,10 +2,12 @@ import { Player, type PlayerAPI, PlayerEvent, type SourceConfig } from 'bitmovin
 import { UIFactory } from 'bitmovin-player-ui';
 import 'bitmovin-player-ui/dist/css/bitmovinplayer-ui.css';
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { type Film, type Preview, isBeforePreview, isPastPreview, previewRemaining } from '../../../discover/model.js';
+import { type Film, type Preview } from '../../../discover/model.js';
 import '../../utils/routeWindowOpenToHost.js';
 import { ICON } from '../cover.js';
 import { Icon } from '../Icon.js';
+import { createManagedSession } from '../player/managedPlayerSession.js';
+import { createPreviewController, type PreviewController } from '../player/previewController.js';
 import { PlayerLoading, PreviewErrorCard } from './shared.js';
 
 const LOAD_TIMEOUT_MS = 30_000; // how long a source may take to load before the stage reports a failure
@@ -36,11 +38,15 @@ const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec 
  * Mounts the Bitmovin Player into a ref'd node that React leaves alone, since
  * the player appends its own DOM. Overlays are siblings React controls. Mount
  * one instance per film (`key={film.id}`); the player is not reused across films.
+ *
+ * A managed session owns the load, its deadline and every event binding, and
+ * a preview controller owns the window state machine, so late loads and
+ * out-of-order events can never touch a torn-down or re-armed preview.
  */
 export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, handoff }: PreviewPlayerProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<PlayerAPI | null>(null);
-  const endedRef = useRef(false); // the window has been reached; re-armed by replay
+  const controllerRef = useRef<PreviewController | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [ended, setEnded] = useState(false);
@@ -58,11 +64,6 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
     if (!node) {
       return;
     }
-    let cancelled = false;
-    let failed = false;
-    let reachedWindow = false; // positions reported before the start offset applies are not seeks
-    let seekingBack = false; // one seek back at a time, while old positions still arrive
-    const previewWindow = { startSec, durationSec };
 
     // One container per player, so teardown can detach this player's DOM alone.
     const container = document.createElement('div');
@@ -81,52 +82,61 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
     playerRef.current = player;
     const uiManager = UIFactory.buildUI(player);
 
+    const session = createManagedSession(player, { timeoutMs: LOAD_TIMEOUT_MS });
+    const controller = createPreviewController({ startSec, durationSec });
+    controllerRef.current = controller;
+
     const fail = (detail: string) => {
-      if (cancelled || failed) {
+      // The controller makes failure sticky; the session's unload stops any
+      // load still in flight so a late Ready cannot clear the error card.
+      if (!controller.fail()) {
         return;
       }
-      failed = true;
-      void player.unload().catch(() => {}); // stop a load that is still in flight
       setError(detail);
       fireError();
     };
 
     const finish = () => {
-      if (cancelled || failed || endedRef.current) {
+      if (controller.ended || controller.failed) {
         return;
       }
-      endedRef.current = true;
       player.pause();
       setEnded(true);
       setRemaining(0);
       fireEnded();
     };
 
-    player.on(PlayerEvent.Ready, () => {
-      if (!cancelled) {
-        setLoading(false);
+    session.bind(PlayerEvent.Ready, () => {
+      setLoading(false);
+    });
+    session.bind(PlayerEvent.TimeChanged, e => {
+      const decision = controller.onPosition((e as { time: number }).time);
+      switch (decision.kind) {
+        case 'seekBack':
+          player.seek(startSec); // the user sought back before the window
+          break;
+        case 'update':
+          setRemaining(decision.remainingSec);
+          break;
+        case 'finish':
+          finish();
+          break;
+        case 'ignore':
+          break;
       }
     });
-    player.on(PlayerEvent.TimeChanged, e => {
-      if (cancelled || failed) {
-        return;
-      }
-      if (isBeforePreview(previewWindow, e.time)) {
-        if (reachedWindow && !seekingBack) {
-          seekingBack = true;
-          player.seek(startSec); // the user sought back before the window
-        }
-        return;
-      }
-      reachedWindow = true;
-      seekingBack = false;
-      setRemaining(previewRemaining(previewWindow, e.time));
-      if (isPastPreview(previewWindow, e.time)) {
+    // A seek has actually completed: positions reported afterwards are real,
+    // so the controller can stop suppressing them.
+    session.bind(PlayerEvent.Seeked, () => controller.onSeeked());
+    session.bind(PlayerEvent.PlaybackFinished, () => {
+      if (controller.onPlaybackFinished().kind === 'finish') {
         finish();
       }
     });
-    player.on(PlayerEvent.PlaybackFinished, finish);
-    player.on(PlayerEvent.Error, e => fail(`Error ${e.code}: ${e.message ?? 'playback failed'}`));
+    session.bind(PlayerEvent.Error, e => {
+      const err = e as { code?: unknown; message?: string };
+      fail(`Error ${String(err.code)}: ${err.message ?? 'playback failed'}`);
+    });
 
     const source: SourceConfig = { title: film.title, options: { startOffset: startSec } };
     if (stream.type === 'hls') {
@@ -135,45 +145,47 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
       source.dash = stream.url;
     }
 
-    let loadTimer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, rej) => {
-      loadTimer = setTimeout(
-        () => rej(new Error(`The preview did not load within ${LOAD_TIMEOUT_MS / 1000}s.`)),
-        LOAD_TIMEOUT_MS,
-      );
+    void session.load(source).then(result => {
+      if (result.status === 'superseded' || session.disposed) {
+        return; // unmounted or switched source: this preview no longer exists
+      }
+      if (result.status === 'error') {
+        fail(result.error.message);
+        return;
+      }
+      // In a sandbox that blocks even muted autoplay the rejection is benign;
+      // the user can press play.
+      player.play().catch(() => {});
     });
-    Promise.race([player.load(source), timeout])
-      .then(() => {
-        if (cancelled || failed) {
-          return;
-        }
-        // In a sandbox that blocks even muted autoplay the rejection is benign;
-        // the user can press play.
-        player.play().catch(() => {});
-      })
-      .catch((e: unknown) => fail(e instanceof Error ? e.message : String(e)))
-      .finally(() => clearTimeout(loadTimer));
 
     return () => {
-      cancelled = true;
-      clearTimeout(loadTimer);
+      // One teardown: clear the load deadline, unbind every event and unload
+      // an in-flight source, then take the player apart.
+      session.dispose();
       playerRef.current = null;
+      controllerRef.current = null;
       uiManager.release();
       container.remove();
       void player.destroy().catch(() => {});
     };
+    // useEffectEvent callbacks are stable by design and always call the latest
+    // props, so they are intentionally omitted; the rest key the player per film.
   }, [film.title, stream.url, stream.type, startSec, durationSec, licenseKey]);
 
   const replay = () => {
     const player = playerRef.current;
-    if (!player) {
+    const controller = controllerRef.current;
+    if (!player || !controller) {
       return;
     }
-    endedRef.current = false; // re-arm the cut-off for the next pass
+    // Re-arm the window and reset the countdown before the seek: positions the
+    // seek back still emits are ignored until playback is inside the window
+    // again, so they cannot re-finish the replay or leave "0:00 left" up.
+    const seekTo = controller.rearmForReplay();
     setEnded(false);
     setRemaining(durationSec);
     onReplay?.();
-    player.seek(startSec);
+    player.seek(seekTo);
     player.play().catch(() => {});
   };
 
