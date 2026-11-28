@@ -258,6 +258,7 @@ function App() {
   const [gift,setGift]=useState(null)
   const [giftState,setGiftState]=useState('idle')
   const view=useRef(null), world=useRef(null), hand=useRef(emptyHand), audio=useRef(0), photoUrls=useRef(new Set())
+  const unmounted=useRef(false)
   const sound=useSound(audio)
   const giftActive=Boolean(gift)
   const displayName=giftActive?gift.name:name
@@ -281,6 +282,7 @@ function App() {
     }).catch(()=>{})
     return ()=>{
       cancelled=true
+      unmounted.current=true
       for(const url of photoUrls.current)URL.revokeObjectURL(url)
       photoUrls.current.clear()
     }
@@ -292,9 +294,11 @@ function App() {
     loadScene().then(({createWorld})=>{
       if(cancelled)return
       const latest=sceneSettings.current
-      world.current=createWorld(view.current,{lite,config:latest.settings,hand,audio,onStatus:setStatus})
-      world.current.photos(latest.photos)
+      world.current=createWorld(view.current,{lite,config:latest.settings,hand,audio,onStatus:setStatus,photos:latest.photos})
+      // 直接以当前相册列表创建相框，避免世界重建后出现空相册窗口
       world.current.setMode(latest.mode)
+      // 开发/自检入口：便于在控制台检查相册资源与显存是否与列表一致
+      if(import.meta.env.DEV)window.__auroraWorld=()=>world.current
     }).catch(error=>{
       if(cancelled)return
       console.error(error)
@@ -339,6 +343,7 @@ function App() {
     const valid=files.filter(file=>['image/jpeg','image/png','image/webp'].includes(file.type)
       ||(!file.type&&/\.(jpe?g|png|webp)$/i.test(file.name)))
     if(!valid.length){if(files.length)setNotice('请选择 JPG、PNG 或 WEBP 格式的照片。');return}
+    const mounted=()=>!unmounted.current
     const results=await Promise.all(valid.map(async file=>{
       const preview=URL.createObjectURL(file)
       try{
@@ -349,12 +354,16 @@ function App() {
         URL.revokeObjectURL(preview)
         return null
       }
+      // 解码途中组件已卸载：不再把 URL 记入集合（否则复查时无法回收），直接释放
+      if(!mounted()){URL.revokeObjectURL(preview);return null}
       const record={id:crypto.randomUUID?.()??Date.now()+'-'+Math.random().toString(36).slice(2),name:file.name,blob:file}
       let persisted=true
       try{await photoStorage('put',record)}catch{persisted=false}
+      if(!mounted()){URL.revokeObjectURL(preview);return null}
       photoUrls.current.add(preview)
       return {...record,url:preview,persisted}
     }))
+    if(!mounted())return
     const pictures=results.filter(Boolean)
     setUploads(current=>[...current,...pictures])
     setNotice(pictures.length!==files.length?'部分文件无法作为照片读取。':pictures.some(item=>!item.persisted)?'浏览器未能保存部分照片，刷新后可能丢失。':'')

@@ -9,6 +9,7 @@ import { makeSky } from './sky'
 import { random } from './random'
 import { makeTree, startY } from './tree'
 import { makeGallery } from './gallery'
+import { createGallerySlot } from './gallery-slot'
 
 const TAU=Math.PI*2
 const fit=(a,b,speed,dt)=>T.MathUtils.damp(a,b,speed,dt)
@@ -110,7 +111,7 @@ function snowfall(lite) {
 }
 
 export function createWorld(element, options) {
-  const { lite, config, hand, audio, onStatus }=options
+  const { lite, config, hand, audio, onStatus, photos }=options
   const reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches
   const renderer=new T.WebGLRenderer({alpha:false,antialias:lite,powerPreference:'high-performance', preserveDrawingBuffer:false})
   renderer.autoClear=false
@@ -134,8 +135,15 @@ export function createWorld(element, options) {
   controls.target.set(0,.74,0)
   const sky=makeSky(lite)
   const tree=makeTree(lite,config)
-  const gallery=makeGallery(reduce,renderer)
-  tree.root.add(gallery.root)
+  // 相册重建时先挂新实例再拆旧实例：两者会短暂共存（各自独立的 root），
+  // 因此渲染期间必须使用当前槽位实例，而不是捕获的旧引用。
+  const gallerySlot=createGallerySlot({
+    create:()=>makeGallery(reduce,renderer),
+    attach:root=>tree.root.add(root),
+    detach:root=>tree.root.remove(root),
+  })
+  // 构造时即可带上相册列表，避免世界创建后出现空相册窗口
+  if(Array.isArray(photos)) gallerySlot.update(photos)
   const snow=snowfall(lite)
   const field=ground()
   scene.add(tree.root,snow,field.group)
@@ -178,7 +186,7 @@ export function createWorld(element, options) {
     if(event.button!==0 || activePointer!==null)return
     activePointer=event.pointerId
     coordinates(event)
-    if(event.pointerType==='touch' && gallery.tap(camera,mouse.x,mouse.y)) {
+    if(event.pointerType==='touch' && gallerySlot.tap(camera,mouse.x,mouse.y)) {
       mouse.active=false
       return
     }
@@ -223,6 +231,16 @@ export function createWorld(element, options) {
   observer.observe(element)
   resize()
 
+  // 重建相册子树：旧相册整体释放（纹理/材质/几何/环境贴图），再按当前相册列表
+  // 在新相册中重建全部相框。用于世界重建或需要彻底刷新相框资源的场景。
+  function rebuildGallery() {
+    if(disposed)return
+    gallerySlot.rebuild()
+    // 重建后指针交互状态归零，避免指向已释放的相框
+    mouse.pinch=false
+    activePointer=null
+  }
+
   function tick(now) {
     if(disposed)return
     frameId=requestAnimationFrame(tick)
@@ -246,18 +264,35 @@ export function createWorld(element, options) {
     snow.material.uniforms.pixels.value=pixels
     sky.uniforms.time.value=time
     field.ringMaterial.opacity=.18+Math.sin(time*.8)*.045
-    const hovered=gallery.frame(camera,control,time,dt,tree.root.rotation.y)
+    const hovered=gallerySlot.frame(camera,control,time,dt,tree.root.rotation.y)
     const next=burst?'burst':hovered?'hover':'idle'
     if(next!==status){status=next;onStatus(next);surface.style.cursor=burst?'grabbing':hovered?'pointer':'grab'}
     if(composer)composer.render(dt)
     else {worldPass.renderToScreen=true;worldPass.render(renderer,null,null)}
   }
   frameId=requestAnimationFrame(tick)
+  function applyPhotos(items) {
+    gallerySlot.update(items)
+  }
   return {
     config: tree.update,
-    photos: gallery.update,
+    photos: applyPhotos,
     setMode(next){ mode=next },
+    // 显式重建相册子树（旧资源全部释放，再按当前相册列表重建所有相框）
+    rebuild(){ rebuildGallery() },
+    // 供本地验证/诊断读取相册内部状态（不影响渲染）
+    galleryState(){ return gallerySlot.inspect() },
+    // 显存/绘制统计快照，便于验证「删除后显存占用随列表下降」
+    memory(){
+      const stats=renderer.info
+      return {
+        textures:stats.memory.textures,
+        geometries:stats.memory.geometries,
+        programs:stats.programs?.length??0,
+      }
+    },
     dispose(){
+      if(disposed)return
       disposed=true
       cancelAnimationFrame(frameId)
       observer.disconnect()
@@ -268,13 +303,16 @@ export function createWorld(element, options) {
       window.removeEventListener('pointerup',up)
       window.removeEventListener('pointercancel',up)
       window.removeEventListener('blur',blur)
-      gallery.dispose()
+      gallerySlot.dispose()
       sky.dispose()
       environment.dispose()
       scene.traverse(object=>{
+        const materials=Array.isArray(object.material)?object.material:[object.material]
+        for(const material of materials) if(material) {
+          material.map?.dispose()
+          material.dispose()
+        }
         object.geometry?.dispose()
-        object.material?.map?.dispose()
-        object.material?.dispose()
       })
       bloom?.dispose()
       output?.dispose()
