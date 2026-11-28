@@ -1,0 +1,16 @@
+{
+	"extends": "@quick-threejs/config/typescript",
+	"compilerOptions": {
+		"experimentalDecorators": true,
+		"emitDecoratorMetadata": true,
+		"removeComments": false,
+
+		"baseUrl": "./src",
+		"outDir": "./dist",
+		"paths": {
+			"@/*": ["./*"]
+		}
+	},
+	"include": ["src"],
+	"exclude": ["*.config.mjs", "*.config.ts", "vite.config.mts"]
+}

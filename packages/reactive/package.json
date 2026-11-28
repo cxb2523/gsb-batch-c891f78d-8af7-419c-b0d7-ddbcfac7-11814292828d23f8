@@ -1,0 +1,77 @@
+{
+	"name": "@quick-threejs/reactive",
+	"version": "0.1.54",
+	"description": "Reactively quick start a three.js app ⚡️",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Neosoulink/quick-threejs.git"
+	},
+	"author": "Neosoulink",
+	"license": "ISC",
+	"publishConfig": {
+		"access": "public",
+		"registry": "https://registry.npmjs.org/"
+	},
+	"bugs": {
+		"url": "https://github.com/Neosoulink/quick-threejs/issues"
+	},
+	"homepage": "https://github.com/Neosoulink/quick-threejs#readme",
+	"keywords": [
+		"threejs",
+		"js",
+		"ts"
+	],
+	"scripts": {
+		"dev": "vite build --watch",
+		"build": "tsc && vite build",
+		"format": "prettier --write \"src/**/*.ts\"",
+		"lint": "eslint --max-warnings=0",
+		"prepare": "pnpm run lint && pnpm run build",
+		"test": "jest --passWithNoTests"
+	},
+	"main": "./dist/main.js",
+	"module": "./dist/main.mjs",
+	"types": "dist",
+	"files": [
+		"dist"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/main.d.ts",
+			"import": "./dist/main.mjs",
+			"require": "./dist/main.js"
+		},
+		"./worker": {
+			"types": "./dist/main.worker.d.ts",
+			"import": "./dist/worker.mjs",
+			"require": "./dist/worker.js"
+		}
+	},
+	"dependencies": {
+		"@quick-threejs/utils": "workspace:*",
+		"@quick-threejs/worker": "workspace:*",
+		"rxjs": "^7.8.2",
+		"threads": "^1.7.0",
+		"three": "^0.187.0",
+		"vite-plugin-glslify": "^2.3.0"
+	},
+	"peerDependencies": {
+		"three": "^0.187.0"
+	},
+	"devDependencies": {
+		"@quick-threejs/config": "workspace:*",
+		"@types/events": "^3.0.3",
+		"@types/jest": "^30.0.0",
+		"@types/node": "^24.3.1",
+		"@types/stats.js": "^0.17.4",
+		"@types/three": "^0.187.0",
+		"babel-jest": "^30.4.1",
+		"events": "^3.3.0",
+		"jest": "^30.5.2",
+		"reflect-metadata": "^0.2.2",
+		"ts-jest": "^29.4.14",
+		"ts-node": "^10.9.2",
+		"tsyringe": "^4.10.0",
+		"vite": "^8.3.8"
+	}
+}

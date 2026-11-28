@@ -1,0 +1,35 @@
+{
+	"name": "with-reactive-react-router",
+	"private": true,
+	"version": "0.0.32",
+	"type": "module",
+	"scripts": {
+		"build": "react-router build",
+		"dev": "react-router dev --host",
+		"start": "react-router-serve ./build/server/index.js",
+		"typecheck": "react-router typegen && tsc --build --noEmit"
+	},
+	"dependencies": {
+		"@quick-threejs/reactive": "workspace:*",
+		"@react-router/node": "^8.4.0",
+		"@react-router/serve": "^7.1.1",
+		"isbot": "^5.1.29",
+		"react": "^19.3.1",
+		"react-dom": "^19.3.1",
+		"react-router": "^7.9.0",
+		"three": "^0.187.0",
+		"stats.js": "^0.17.0"
+	},
+	"devDependencies": {
+		"@quick-threejs/config": "workspace:*",
+		"@react-router/dev": "^8.5.2",
+		"@tailwindcss/postcss": "^4.2.1",
+		"@types/node": "^25.5.0",
+		"@types/react": "^19.3.0",
+		"@types/react-dom": "^19.3.0",
+		"@types/three": "^0.187.0",
+		"postcss": "^8.5.15",
+		"tailwindcss": "^4.2.1",
+		"vite-tsconfig-paths": "^6.1.1"
+	}
+}

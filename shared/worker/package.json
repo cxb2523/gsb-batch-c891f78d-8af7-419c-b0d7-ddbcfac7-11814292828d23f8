@@ -1,0 +1,41 @@
+{
+	"name": "@quick-threejs/worker",
+	"version": "0.1.22",
+	"description": "Worker thread pool utilities for quick-threejs",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Neosoulink/quick-threejs.git",
+		"directory": "shared/worker"
+	},
+	"license": "ISC",
+	"publishConfig": {
+		"access": "public",
+		"registry": "https://registry.npmjs.org/"
+	},
+	"scripts": {
+		"prepare": "pnpm run build",
+		"lint": "eslint && tsc --noEmit",
+		"dev": "vite build --watch",
+		"build": "pnpm run lint && vite build"
+	},
+	"files": [
+		"dist"
+	],
+	"main": "./dist/main.umd.js",
+	"module": "./dist/main.mjs",
+	"types": "./dist/main.d.ts",
+	"dependencies": {
+		"@quick-threejs/utils": "workspace:*",
+		"threads": "^1.7.0",
+		"three": "^0.187.0"
+	},
+	"devDependencies": {
+		"@quick-threejs/config": "workspace:*",
+		"@types/node": "^24.3.1",
+		"@types/three": "^0.187.0"
+	},
+	"peerDependencies": {
+		"threads": "^1.7.0",
+		"three": "^0.187.0"
+	}
+}

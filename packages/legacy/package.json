@@ -1,0 +1,58 @@
+{
+	"name": "@quick-threejs/legacy",
+	"version": "0.1.14",
+	"description": "Quick threejs helper",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Neosoulink/quick-threejs.git"
+	},
+	"keywords": [
+		"threejs",
+		"js",
+		"ts"
+	],
+	"files": [
+		"dist/**/*"
+	],
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"author": "Neosoulink",
+	"license": "ISC",
+	"publishConfig": {
+		"access": "public",
+		"registry": "https://registry.npmjs.org/"
+	},
+	"bugs": {
+		"url": "https://github.com/Neosoulink/quick-threejs/issues"
+	},
+	"homepage": "https://github.com/Neosoulink/quick-threejs#readme",
+	"scripts": {
+		"build": "tsc",
+		"dev": "tsc --watch",
+		"format": "prettier --write \"src/**/*.ts\"",
+		"lint": "eslint --max-warnings=0",
+		"prepare": "npm run build",
+		"test": "jest --passWithNoTests"
+	},
+	"dependencies": {
+		"three": "^0.187.0"
+	},
+	"devDependencies": {
+		"@babel/preset-env": "^8.0.7",
+		"@quick-threejs/config": "workspace:*",
+		"@types/events": "^3.0.3",
+		"@types/jest": "^30.0.0",
+		"@types/stats.js": "^0.17.4",
+		"@types/three": "^0.187.0",
+		"babel-jest": "^30.4.1",
+		"events": "^3.3.0",
+		"jest": "^30.5.2",
+		"path": "^0.12.7",
+		"prettier": "^3.4.2",
+		"ts-jest": "^29.4.14",
+		"ts-node": "^10.9.2"
+	},
+	"peerDependencies": {
+		"stats.js": "^0.17.0"
+	}
+}
