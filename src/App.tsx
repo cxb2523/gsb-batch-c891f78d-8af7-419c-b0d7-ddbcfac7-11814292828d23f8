@@ -12,6 +12,20 @@ import { getRandomWord } from './data/dictionaries';
 import { TRANSLATIONS } from './data/translations';
 import { soundEngine } from './services/audio';
 import { animationService } from './services/animation';
+import {
+  getHitWindowProgress,
+  getHitWindowPx,
+  getLaneX,
+  getMissProgress,
+  getRhythmLayout,
+  progressToY
+} from './services/rhythmGeometry.ts';
+import {
+  TIER_POINTS,
+  advanceNotes,
+  evaluateRhythmPress,
+  markNoteHit
+} from './services/rhythmPress.ts';
 import { RhythmCanvas } from './components/RhythmCanvas';
 import { WordStack } from './components/WordStack';
 import { ParagraphView } from './components/ParagraphView';
@@ -86,11 +100,41 @@ export const App: React.FC = () => {
   const gameStateRef = useRef(gameState);
   const statsRef = useRef(stats);
 
+  // Refs are the source of truth for event handlers and the animation loop.
+  // They are updated synchronously inside each mutation (see updateStats,
+  // setCurrentWord calls, advanceToNextWord...) rather than reassigned during
+  // render, which would clobber a fresh value with a one-render-stale state.
   currentWordRef.current = currentWord;
   upcomingWordsRef.current = upcomingWords;
   notesRef.current = notes;
   gameStateRef.current = gameState;
-  statsRef.current = stats;
+
+  const hasAdvancedRef = useRef(false);
+  // Ids of words whose completion (success or miss) has already been handled.
+  // Guarantees a word triggers exactly one advancement even if several state
+  // updates land in the same frame.
+  const resolvedWordIdsRef = useRef<Set<string>>(new Set());
+  // Ids of notes already scored by a key press. Marks synchronously on press
+  // so rapid repeated key events cannot score the same letter twice.
+  const scoredNoteIdsRef = useRef<Set<string>>(new Set());
+  // Test-only freeze flag (driven through the debug API) that stops notes
+  // from falling so automated tests can pin a note at a chosen position.
+  const frozenRef = useRef(false);
+
+  // Single funnel for stats mutations. Updating statsRef synchronously inside
+  // the functional updater means any handler that runs later in the same tick
+  // (e.g. the next key event in a rapid burst, or the animation frame) reads
+  // the already-updated combo/score instead of a one-render-stale snapshot.
+  const updateStats = useCallback(
+    (updater: (prev: GameStats) => GameStats) => {
+      setStats(prev => {
+        const next = updater(prev);
+        statsRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
 
   // Auto-detect mobile touch screen on mount
   useEffect(() => {
@@ -107,6 +151,14 @@ export const App: React.FC = () => {
     soundEngine.setMusicVolume(settings.musicVolume);
   }, [settings]);
 
+  // Monotonic counter so words/notes spawned in the same millisecond still
+  // get unique ids (rapid word completion can spawn several per frame).
+  const idCounterRef = useRef(0);
+  const nextId = () => {
+    idCounterRef.current += 1;
+    return idCounterRef.current;
+  };
+
   // Spawn notes for a new word
   const spawnWordNotes = useCallback((wordText: string, wordId: string) => {
     const newNotes: NoteNode[] = [];
@@ -118,7 +170,7 @@ export const App: React.FC = () => {
       const initialProgress = -0.18 * i;
 
       newNotes.push({
-        id: `${wordId}-${i}-${Date.now()}`,
+        id: `${wordId}-${i}-${nextId()}`,
         char: char.toLowerCase(),
         wordId,
         charIndex: i,
@@ -145,7 +197,7 @@ export const App: React.FC = () => {
       ...queue.slice(1),
       getRandomWord(settings.language, activeDiff)
     ];
-    const newWordId = `word-${Date.now()}`;
+    const newWordId = `word-${nextId()}`;
 
     const newWordItem: WordItem = {
       id: newWordId,
@@ -159,13 +211,23 @@ export const App: React.FC = () => {
     setUpcomingWords(newUpcoming);
     upcomingWordsRef.current = newUpcoming;
 
+    // New word: reset per-word guards so its letters can be scored and the
+    // word itself can complete exactly once.
+    hasAdvancedRef.current = false;
+    scoredNoteIdsRef.current.clear();
+
     spawnWordNotes(nextWordText, newWordId);
   }, [settings.language, spawnWordNotes]);
 
-  const hasAdvancedRef = useRef(false);
-
   // Handle Word Completion & Level Progression Logic
   const handleWordCompleted = useCallback((wasSuccess: boolean) => {
+    const word = currentWordRef.current;
+    if (!word) return;
+
+    // Idempotency: a single word can only complete (and advance) once.
+    if (resolvedWordIdsRef.current.has(word.id)) return;
+    resolvedWordIdsRef.current.add(word.id);
+
     const currentCompleted = statsRef.current.completedWordsCount || 0;
 
     if (wasSuccess) {
@@ -202,7 +264,7 @@ export const App: React.FC = () => {
         }, 30);
       }
 
-      setStats(s => ({
+      updateStats(s => ({
         ...s,
         completedWordsCount: newCompletedWords,
         level: newLevel,
@@ -217,7 +279,7 @@ export const App: React.FC = () => {
     } else {
       // Word missed (fell past strike line)
       soundEngine.playHit('MISS');
-      setStats(s => {
+      updateStats(s => {
         const newMissedWords = (s.missedWordsCount || 0) + 1;
         if (newMissedWords >= 3) {
           setTimeout(() => setGameState('gameover'), 50);
@@ -236,12 +298,12 @@ export const App: React.FC = () => {
         hasAdvancedRef.current = false;
       }, 20);
     }
-  }, [advanceToNextWord]);
+  }, [advanceToNextWord, updateStats]);
 
   // Start / Restart Game Round
   const startNewGame = useCallback(() => {
     const firstWordText = getRandomWord(settings.language, 'easy');
-    const firstWordId = `word-${Date.now()}`;
+    const firstWordId = `word-${nextId()}`;
 
     const queue: string[] = [];
     for (let i = 0; i < 6; i++) {
@@ -264,9 +326,11 @@ export const App: React.FC = () => {
     spawnWordNotes(firstWordText, firstWordId);
 
     hasAdvancedRef.current = false;
+    resolvedWordIdsRef.current.clear();
+    scoredNoteIdsRef.current.clear();
     setLevelUpInfo(null);
 
-    setStats({
+    const freshStats: GameStats = {
       score: 0,
       combo: 0,
       maxCombo: 0,
@@ -285,7 +349,9 @@ export const App: React.FC = () => {
       startTime: Date.now(),
       wpm: 0,
       accuracy: 100
-    });
+    };
+    statsRef.current = freshStats;
+    setStats(freshStats);
 
     setJudgments([]);
     setParticles([]);
@@ -319,6 +385,7 @@ export const App: React.FC = () => {
 
     let animId: number;
     let lastTime = performance.now();
+    let lastWpmUpdateMs = 0;
 
     const update = (now: number) => {
       if (gameStateRef.current !== 'playing' || settings.gameMode !== 'rhythm') return;
@@ -326,51 +393,81 @@ export const App: React.FC = () => {
       const delta = (now - lastTime) / 1000;
       lastTime = now;
 
+      // Test freeze: the automation harness owns note positions in this mode,
+      // so the simulation must not move or rebuild them. Miss/word checks are
+      // irrelevant while frozen; particles and judgments still update.
+      if (frozenRef.current) {
+        setParticles(prev =>
+          prev
+            .map(p => ({
+              ...p,
+              x: p.x + p.vx,
+              y: p.y + p.vy,
+              alpha: 1 - p.life / p.maxLife,
+              life: p.life + 1
+            }))
+            .filter(p => p.life < p.maxLife)
+        );
+        setJudgments(prev => prev.filter(j => Date.now() - j.timestamp < 900));
+        animId = requestAnimationFrame(update);
+        return;
+      }
+
       // Falling speed multiplier based on progressive currentSpeed (starts at 0.7, caps at 1.85)
-      const currentSpeedMultiplier = (stats.currentSpeed || 0.7) * 0.45;
+      const currentSpeedMultiplier = (statsRef.current.currentSpeed || 0.7) * 0.45;
+      // Geometry shared with the canvas renderer; follows resize and the
+      // mobile-keyboard strike-line shift automatically.
+      const layout = getRhythmLayout();
 
-      // 1. Move all notes downwards
-      setNotes(prevNotes => {
-        let wordWasMissed = false;
-        const currWord = currentWordRef.current;
+      // 1. Move all notes downwards (miss line comes from the same geometry
+      //    as the hit window, so a note is auto-missed right when it visibly
+      //    leaves the target ring area).
+      const { notes: movedNotes } = advanceNotes(
+        notesRef.current,
+        delta,
+        currentSpeedMultiplier,
+        layout
+      );
 
-        const updated = prevNotes.map(note => {
-          if (note.hit || note.missed) return note;
+      // 2. Assign every note's screen position here, in the single source of
+      //    truth (the notes array), using the SAME geometry helpers the canvas
+      //    renderer uses. The canvas therefore never mutates note objects and
+      //    input/judgment logic reads exactly the coordinates that are drawn.
+      const advancedNotes = layout.height
+        ? movedNotes.map(note => ({
+            ...note,
+            x: getLaneX(layout, note.laneIndex),
+            y: progressToY(note.progress, layout)
+          }))
+        : movedNotes;
+      notesRef.current = advancedNotes;
+      setNotes(advancedNotes);
 
-          const newProgress = note.progress + delta * currentSpeedMultiplier;
+      // 3. Check active word letter progression & automatic advance if missed.
+      //    Read everything from refs so multiple updates in one frame cannot
+      //    trigger the advancement twice.
+      const currWord = currentWordRef.current;
+      let wordWasMissed = false;
+      if (currWord) {
+        const targetNote = advancedNotes.find(n => n.charIndex === currWord.typedIndex);
+        const missProgress = layout.height ? getMissProgress(layout) : 1.15;
+        if (targetNote && (targetNote.missed || targetNote.progress > missProgress)) {
+          wordWasMissed = true;
+        }
 
-          // Check if passed strike line
-          if (newProgress > 1.15) {
-            return { ...note, progress: newProgress, missed: true };
-          }
-
-          return { ...note, progress: newProgress };
-        });
-
-        // 2. Check active word letter progression & automatic advance if missed
-        if (currWord) {
-          const targetNote = updated.find(n => n.charIndex === currWord.typedIndex);
-          if (targetNote && (targetNote.missed || targetNote.progress > 1.15)) {
+        const wordNotes = advancedNotes.filter(n => n.wordId === currWord.id);
+        if (wordNotes.length > 0 && wordNotes.every(n => n.hit || n.missed)) {
+          if (currWord.typedIndex < currWord.text.length) {
             wordWasMissed = true;
           }
-
-          const wordNotes = updated.filter(n => n.wordId === currWord.id);
-          if (wordNotes.length > 0 && wordNotes.every(n => n.hit || n.missed)) {
-            const hasUnfinishedLetters = currWord.typedIndex < currWord.text.length;
-            if (hasUnfinishedLetters) {
-              wordWasMissed = true;
-            }
-          }
         }
+      }
 
-        // 3. Handle Word Missed Advancement
-        if (wordWasMissed && !hasAdvancedRef.current) {
-          hasAdvancedRef.current = true;
-          handleWordCompleted(false);
-        }
-
-        return updated;
-      });
+      // 4. Handle Word Missed Advancement (guarded twice: frame flag + word id)
+      if (wordWasMissed && !hasAdvancedRef.current) {
+        hasAdvancedRef.current = true;
+        handleWordCompleted(false);
+      }
 
       // 4. Update Particles
       setParticles(prev =>
@@ -388,57 +485,74 @@ export const App: React.FC = () => {
       // 5. Clean up expired judgments
       setJudgments(prev => prev.filter(j => Date.now() - j.timestamp < 900));
 
-      // 6. Real-time WPM Calculation
-      setStats(s => {
-        if (!s.startTime) return s;
-        const elapsedMins = (Date.now() - s.startTime) / 60000;
-        if (elapsedMins <= 0) return s;
-        const currentWpm = Math.round((s.correctLettersTyped / 5) / elapsedMins);
-        return { ...s, wpm: currentWpm };
-      });
+      // 6. Real-time WPM Calculation (throttled to ~1 Hz and read from the
+      //    latest ref so the per-frame update can never overwrite a combo or
+      //    score that a key press applied between frames).
+      const nowMs = Date.now();
+      if (nowMs - lastWpmUpdateMs >= 1000) {
+        lastWpmUpdateMs = nowMs;
+        const latest = statsRef.current;
+        if (latest.startTime) {
+          const elapsedMins = (nowMs - latest.startTime) / 60000;
+          if (elapsedMins > 0) {
+            const currentWpm = Math.round((latest.correctLettersTyped / 5) / elapsedMins);
+            if (currentWpm !== latest.wpm) {
+              updateStats(s => ({ ...s, wpm: currentWpm }));
+            }
+          }
+        }
+      }
 
       animId = requestAnimationFrame(update);
     };
 
     animId = requestAnimationFrame(update);
     return () => cancelAnimationFrame(animId);
-  }, [gameState, settings.gameMode, stats.currentSpeed, handleWordCompleted]);
+  }, [gameState, settings.gameMode, handleWordCompleted, updateStats]);
 
-  // Handle Input Keypress with Strike Line Timing Restriction
+  // Handle Input Keypress with geometry-based strike line timing.
+  // All reads come from refs and the scored-note guard flips synchronously,
+  // so N rapid presses on the same letter resolve that letter exactly once.
   const handleKeyPress = useCallback(
     (pressedChar: string) => {
-      if (gameState !== 'playing' || settings.gameMode !== 'rhythm' || !currentWord) return;
+      if (gameStateRef.current !== 'playing' || settings.gameMode !== 'rhythm') return;
 
-      const charToMatch = pressedChar.toLowerCase();
-      const targetCharIndex = currentWord.typedIndex;
-      const targetChar = currentWord.text[targetCharIndex]?.toLowerCase();
+      const word = currentWordRef.current;
+      if (!word || hasAdvancedRef.current) return;
+      if (resolvedWordIdsRef.current.has(word.id)) return;
 
-      // Find active note for current target letter
-      const targetNote = notes.find(
-        n => !n.hit && !n.missed && n.charIndex === targetCharIndex
-      );
+      const layout = getRhythmLayout();
+      const liveNotes = notesRef.current;
 
-      // Rule: Keystrokes are ONLY accepted if the target note is currently inside the bottom circles row (progress 0.70 to 1.15)
-      if (!targetNote) return;
+      const outcome = evaluateRhythmPress({
+        pressedChar,
+        targetCharIndex: word.typedIndex,
+        notes: liveNotes,
+        layout
+      });
 
-      const isInHitWindow = targetNote.progress >= 0.70 && targetNote.progress <= 1.15;
+      if (outcome.kind === 'NO_TARGET') return;
 
-      if (!isInHitWindow) {
-        // Attempted too early (note is still above circles) or too late: resets combo & multiplier bar to x1, does NOT lose lives!
+      const note = outcome.note;
+      if (!note) return;
+
+      // Timing misses (note visibly outside the ring): combo reset, no
+      // progression, no life lost. Visible position drives the label.
+      if (outcome.kind === 'EARLY' || outcome.kind === 'LATE') {
         soundEngine.playHit('MISS');
         setJudgments(j => [
           ...j,
           {
-            id: `early-${Date.now()}`,
+            id: `timing-${note.id}-${Date.now()}`,
             type: 'MISS',
-            x: targetNote.x || window.innerWidth / 2,
-            y: targetNote.y || window.innerHeight * 0.72,
+            x: outcome.x || window.innerWidth / 2,
+            y: outcome.y || window.innerHeight * 0.72,
             timestamp: Date.now(),
-            text: targetNote.progress < 0.70 ? 'TEMPRANO' : 'TARDE',
+            text: outcome.kind === 'EARLY' ? 'TEMPRANO' : 'TARDE',
             color: '#f59e0b'
           }
         ]);
-        setStats(s => ({
+        updateStats(s => ({
           ...s,
           combo: 0,
           multiplier: 1,
@@ -447,92 +561,10 @@ export const App: React.FC = () => {
         return; // REJECT KEYPRESS - DO NOT ADVANCE!
       }
 
-      if (charToMatch === targetChar) {
-        // Correct Key Press inside timing window!
-        soundEngine.playKeyPress();
-
-        let judgmentType: 'PERFECT' | 'GREAT' | 'GOOD' = 'GOOD';
-        let points = 100;
-        let color = '#10b981'; // Green
-
-        const diff = Math.abs(targetNote.progress - 1.0);
-        if (diff < 0.12) {
-          judgmentType = 'PERFECT';
-          points = 300;
-          color = '#f59e0b'; // Gold
-        } else if (diff < 0.22) {
-          judgmentType = 'GREAT';
-          points = 200;
-          color = '#06b6d4'; // Cyan
-        }
-
-        // Mark note as hit
-        setNotes(prev =>
-          prev.map(n => (n.id === targetNote.id ? { ...n, hit: true } : n))
-        );
-        spawnParticles(targetNote.x, targetNote.y, color);
-
-        // Update Stats & Combo
-        setStats(s => {
-          const newCombo = s.combo + 1;
-          const newMaxCombo = Math.max(s.maxCombo, newCombo);
-          const newMultiplier = Math.min(4, 1 + Math.floor(newCombo / 10));
-          const earnedScore = points * newMultiplier;
-
-          if (newMultiplier > s.multiplier) {
-            soundEngine.playComboUp(newMultiplier);
-          } else {
-            soundEngine.playHit(judgmentType, newCombo);
-          }
-
-          const newTotal = s.totalLettersTyped + 1;
-          const newCorrect = s.correctLettersTyped + 1;
-          const newAcc = (newCorrect / newTotal) * 100;
-
-          return {
-            ...s,
-            score: s.score + earnedScore,
-            combo: newCombo,
-            maxCombo: newMaxCombo,
-            multiplier: newMultiplier,
-            perfectCount: s.perfectCount + (judgmentType === 'PERFECT' ? 1 : 0),
-            greatCount: s.greatCount + (judgmentType === 'GREAT' ? 1 : 0),
-            goodCount: s.goodCount + (judgmentType === 'GOOD' ? 1 : 0),
-            totalLettersTyped: newTotal,
-            correctLettersTyped: newCorrect,
-            accuracy: newAcc
-          };
-        });
-
-        // Add Judgment Text
-        setJudgments(j => [
-          ...j,
-          {
-            id: `hit-${Date.now()}`,
-            type: judgmentType,
-            x: targetNote.x,
-            y: targetNote.y,
-            timestamp: Date.now(),
-            text: judgmentType,
-            color
-          }
-        ]);
-
-        // Advance Word Progress
-        const nextTypedIndex = currentWord.typedIndex + 1;
-
-        if (nextTypedIndex >= currentWord.text.length) {
-          hasAdvancedRef.current = true;
-          handleWordCompleted(true);
-        } else {
-          const updatedWord = { ...currentWord, typedIndex: nextTypedIndex };
-          setCurrentWord(updatedWord);
-          currentWordRef.current = updatedWord;
-        }
-      } else {
-        // Wrong Key Press / Early press: resets combo & multiplier bar to x1, does NOT lose lives!
+      if (outcome.kind === 'WRONG_KEY') {
+        // Wrong key inside the window: resets combo & multiplier, no life lost.
         soundEngine.playHit('MISS');
-        setStats(s => {
+        updateStats(s => {
           const newTotal = s.totalLettersTyped + 1;
           const newAcc = (s.correctLettersTyped / newTotal) * 100;
 
@@ -545,9 +577,86 @@ export const App: React.FC = () => {
             accuracy: newAcc
           };
         });
+        return;
+      }
+
+      // HIT path — guard first, synchronously, before any state update so a
+      // burst of key events in the same frame cannot double-score the note.
+      if (scoredNoteIdsRef.current.has(note.id)) return;
+      scoredNoteIdsRef.current.add(note.id);
+
+      const tier = outcome.tier || 'GOOD';
+      const points = TIER_POINTS[tier];
+      const color = tier === 'PERFECT' ? '#f59e0b' : tier === 'GREAT' ? '#06b6d4' : '#10b981';
+
+      soundEngine.playKeyPress();
+
+      // Mark note as hit once, in both the ref (immediately visible to later
+      // synchronous key events) and React state.
+      const updatedNotes = markNoteHit(notesRef.current, note.id);
+      notesRef.current = updatedNotes;
+      setNotes(updatedNotes);
+      spawnParticles(outcome.x, outcome.y, color);
+
+      // Update Stats & Combo exactly once for this note.
+      updateStats(s => {
+        const newCombo = s.combo + 1;
+        const newMaxCombo = Math.max(s.maxCombo, newCombo);
+        const newMultiplier = Math.min(4, 1 + Math.floor(newCombo / 10));
+        const earnedScore = points * newMultiplier;
+
+        if (newMultiplier > s.multiplier) {
+          soundEngine.playComboUp(newMultiplier);
+        } else {
+          soundEngine.playHit(tier, newCombo);
+        }
+
+        const newTotal = s.totalLettersTyped + 1;
+        const newCorrect = s.correctLettersTyped + 1;
+        const newAcc = (newCorrect / newTotal) * 100;
+
+        return {
+          ...s,
+          score: s.score + earnedScore,
+          combo: newCombo,
+          maxCombo: newMaxCombo,
+          multiplier: newMultiplier,
+          perfectCount: s.perfectCount + (tier === 'PERFECT' ? 1 : 0),
+          greatCount: s.greatCount + (tier === 'GREAT' ? 1 : 0),
+          goodCount: s.goodCount + (tier === 'GOOD' ? 1 : 0),
+          totalLettersTyped: newTotal,
+          correctLettersTyped: newCorrect,
+          accuracy: newAcc
+        };
+      });
+
+      // Add Judgment Text
+      setJudgments(j => [
+        ...j,
+        {
+          id: `hit-${note.id}`,
+          type: tier,
+          x: outcome.x,
+          y: outcome.y,
+          timestamp: Date.now(),
+          text: tier,
+          color
+        }
+      ]);
+
+      // Advance Word Progress exactly once per letter.
+      const nextTypedIndex = word.typedIndex + 1;
+
+      if (nextTypedIndex >= word.text.length) {
+        hasAdvancedRef.current = true;
+        handleWordCompleted(true);
+      } else {
+        const updatedWord = { ...word, typedIndex: nextTypedIndex };
+        setCurrentWord(updatedWord);
+        currentWordRef.current = updatedWord;
       }
     },
-    [gameState, currentWord, notes, handleWordCompleted]
+    [settings.gameMode, handleWordCompleted, updateStats]
   );
 
   // Physical Keyboard Listener
@@ -583,6 +692,71 @@ export const App: React.FC = () => {
       animationService.animateMenuEntrance(menuContainerRef.current);
     }
   }, [gameState]);
+
+  // Debug/automation hook used by the browser acceptance tests (CDP). It only
+  // exposes state snapshots and controlled mutations; production play never
+  // touches it. All values come from the same refs the game logic uses.
+  useEffect(() => {
+    const debugApi = {
+      snapshot: () => {
+        const layout = getRhythmLayout();
+        return {
+          word: currentWordRef.current
+            ? { ...currentWordRef.current }
+            : null,
+          notes: notesRef.current.map(n => ({ ...n })),
+          stats: { ...statsRef.current },
+          judgments,
+          layout: (() => {
+            const windowBounds = getHitWindowProgress(layout);
+            return {
+              ...layout,
+              strikeRatio: layout.hasMobileKeyboard ? 0.5 : 0.72,
+              strikeY: layout.height * (layout.hasMobileKeyboard ? 0.5 : 0.72),
+              hitWindow: {
+                min: windowBounds.min,
+                max: windowBounds.max,
+                px: getHitWindowPx(layout)
+              }
+            };
+          })()
+        };
+      },
+      setNoteProgress: (charIndex: number, progress: number) => {
+        const layout = getRhythmLayout();
+        const updated = notesRef.current.map(n => {
+          // Allow repositioning any non-missed note, including ones already
+          // hit, so tests can pin the currently active letter precisely.
+          if (n.charIndex !== charIndex || n.missed) return n;
+          return layout.height
+            ? {
+                ...n,
+                progress,
+                x: getLaneX(layout, n.laneIndex),
+                y: progressToY(progress, layout)
+              }
+            : { ...n, progress };
+        });
+        notesRef.current = updated;
+        setNotes(updated);
+      },
+      setMobileKeyboard: (on: boolean) => {
+        setSettings(s => ({ ...s, showMobileKeyboard: !!on }));
+      },
+      // Test-only: freeze note falling so fixtures stay at a chosen progress.
+      setFrozen: (frozen: boolean) => {
+        frozenRef.current = !!frozen;
+      },
+      start: () => {
+        frozenRef.current = false;
+        startNewGame();
+      }
+    };
+    (window as unknown as { __RHYTHM_DEBUG__?: unknown }).__RHYTHM_DEBUG__ = debugApi;
+    return () => {
+      delete (window as unknown as { __RHYTHM_DEBUG__?: unknown }).__RHYTHM_DEBUG__;
+    };
+  }, [judgments, startNewGame]);
 
   return (
     <div className="w-screen h-screen flex flex-col bg-slate-950 text-white font-sans overflow-hidden select-none">
@@ -707,9 +881,9 @@ export const App: React.FC = () => {
               settings={settings}
               stats={stats}
               isPaused={gameState === 'paused'}
-              onUpdateStats={setStats}
+              onUpdateStats={updateStats}
               onCompleteRound={(bonus) => {
-                setStats(s => ({
+                updateStats(s => ({
                   ...s,
                   score: s.score + bonus,
                   completedParagraphs: (s.completedParagraphs || 0) + 1

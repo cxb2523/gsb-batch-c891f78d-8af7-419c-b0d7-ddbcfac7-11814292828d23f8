@@ -1,5 +1,13 @@
 import React, { useEffect, useRef } from 'react';
-import type { NoteNode, HitJudgment, Particle } from '../types/game';
+import type { NoteNode, HitJudgment, Particle } from '../types/game.ts';
+import {
+  NUM_LANES,
+  getLaneX,
+  getNoteRadius,
+  getRingRadius,
+  getStrikeY,
+  setRhythmLayout
+} from '../services/rhythmGeometry.ts';
 
 interface RhythmCanvasProps {
   notes: NoteNode[];
@@ -17,6 +25,11 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
   hasMobileKeyboard = false
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Latest props mirrored into a ref so the single persistent render loop
+  // always draws current data without restarting (and losing a frame) on
+  // every React state update.
+  const propsRef = useRef({ notes, judgments, particles, combo, hasMobileKeyboard });
+  propsRef.current = { notes, judgments, particles, combo, hasMobileKeyboard };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -27,6 +40,13 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
     let animationFrameId: number;
 
     const render = () => {
+      const {
+        notes: currentNotes,
+        judgments: currentJudgments,
+        particles: currentParticles,
+        hasMobileKeyboard: keyboardVisible
+      } = propsRef.current;
+
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
       if (canvas.width !== width || canvas.height !== height) {
@@ -34,12 +54,18 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         canvas.height = height;
       }
 
-      ctx.clearRect(0, 0, width, height);
+      // Publish the exact geometry used for this frame so the input/judgment
+      // logic in App.tsx judges against the same strike line and pixel
+      // windows the player sees (also after resize / keyboard toggles).
+      setRhythmLayout({ width, height, hasMobileKeyboard: keyboardVisible });
 
-      // Strike Line parameters - set at 50% height if mobile keyboard is visible, else 72%
-      const strikeY = height * (hasMobileKeyboard ? 0.50 : 0.72);
-      const numLanes = 4;
-      const laneWidth = width / (numLanes + 1);
+      const layout = { width, height, hasMobileKeyboard: keyboardVisible };
+      const strikeY = getStrikeY(layout);
+      const laneWidth = width / (NUM_LANES + 1);
+      const isMobileScreen = width < 640 || keyboardVisible;
+      const ringRadius = getRingRadius(width, keyboardVisible);
+
+      ctx.clearRect(0, 0, width, height);
 
       // 4 Lane Themes for Falling Letter Circles (Soft, matte non-neon colors)
       const LANE_THEMES = [
@@ -75,7 +101,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
       // 1. Draw Lane Lines & Grid
       ctx.lineWidth = 1;
-      for (let i = 1; i <= numLanes; i++) {
+      for (let i = 1; i <= NUM_LANES; i++) {
         const x = i * laneWidth;
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
         ctx.beginPath();
@@ -94,8 +120,6 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       }
 
       // 2. Draw Horizontal Strike Line & Target Rings (Responsive sizing for Mobile)
-      const isMobileScreen = width < 640 || hasMobileKeyboard;
-      const ringRadius = isMobileScreen ? 20 : 30;
       const coffeeStrokeColor = '#A88267';
       const coffeeGlowColor = 'rgba(168, 130, 103, 0.5)';
 
@@ -107,8 +131,8 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       // Draw horizontal strike line in SEGMENTS so it never passes inside the circles
       ctx.beginPath();
       let currentX = 0;
-      for (let i = 1; i <= numLanes; i++) {
-        const laneCenterX = i * laneWidth;
+      for (let i = 1; i <= NUM_LANES; i++) {
+        const laneCenterX = getLaneX(layout, i - 1);
         const lineEndX = laneCenterX - ringRadius;
         ctx.moveTo(currentX, strikeY);
         ctx.lineTo(lineEndX, strikeY);
@@ -121,8 +145,8 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       ctx.shadowBlur = 0;
 
       // Draw 4 lane target circles: ALL in Coffee Color matching the line
-      for (let i = 1; i <= numLanes; i++) {
-        const x = i * laneWidth;
+      for (let i = 0; i < NUM_LANES; i++) {
+        const x = getLaneX(layout, i);
 
         // Path for circle
         ctx.beginPath();
@@ -145,13 +169,11 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx.shadowBlur = 0;
       }
 
-      // Calculate node screen positions
-      const activeNotes = notes.filter(n => !n.hit);
-      activeNotes.forEach(note => {
-        const laneX = (note.laneIndex + 1) * laneWidth;
-        note.x = laneX;
-        note.y = note.progress * strikeY;
-      });
+      // Note screen positions are computed by the game loop with the same
+      // geometry helpers (getLaneX / progressToY) and stored on the notes
+      // themselves, so rendering, input and snapshots always agree. The
+      // canvas only reads them here and never mutates note objects.
+      const activeNotes = currentNotes.filter(n => !n.hit);
 
       // 3. Draw Connecting Path Line between consecutive nodes
       if (activeNotes.length > 1) {
@@ -168,9 +190,9 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       // 4. Draw Falling Letter Nodes (Soft matte colors by lane: 0: Yellow, 1: Blue, 2: Orange, 3: White)
       activeNotes.forEach((note, idx) => {
         const isNextTarget = idx === 0;
-        const radius = isMobileScreen
-          ? (isNextTarget ? 22 : 18)
-          : (isNextTarget ? 34 : 28);
+        const noteRadius = getNoteRadius(width, keyboardVisible);
+        const secondaryRadius = isMobileScreen ? 18 : 28;
+        const radius = isNextTarget ? noteRadius : secondaryRadius;
         const laneTheme = LANE_THEMES[note.laneIndex % 4] || LANE_THEMES[0];
 
         // Soft glow matching lane theme (not neon)
@@ -218,7 +240,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       });
 
       // 5. Draw Spark Particles
-      particles.forEach(p => {
+      currentParticles.forEach(p => {
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
         ctx.fillStyle = p.color;
@@ -229,7 +251,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
       // 6. Draw Judgment Feedback Texts (PERFECT, GREAT, MISS)
       const now = Date.now();
-      judgments.forEach(j => {
+      currentJudgments.forEach(j => {
         const age = (now - j.timestamp) / 1000;
         if (age < 0.8) {
           const alpha = 1 - age / 0.8;
@@ -257,7 +279,9 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
     return () => {
       cancelAnimationFrame(animationFrameId);
     };
-  }, [notes, judgments, particles, combo, hasMobileKeyboard]);
+    // The loop reads every value through propsRef; run once on mount only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-gradient-to-b from-slate-950 via-zinc-950 to-neutral-950 select-none">
