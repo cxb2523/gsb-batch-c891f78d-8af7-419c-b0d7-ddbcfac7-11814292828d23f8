@@ -359,14 +359,60 @@ function segmentSheets(
 }
 
 /**
- * Join wedge at the vertex between `prev` and `next` on the `s` side, or `null` where the
- * parallel curves overlap instead of diverging.
+ * The outer boundary of a round join whose half-width changes from `r1` (on the `prev`
+ * side) to `r2` (on the `next` side): a spiral whose radius changes linearly with the turn
+ * angle, so it passes exactly through both offset points and reduces to a circular arc
+ * when both radii agree. Returned as fitted `C` vertices running from `a` to `b`.
+ */
+function roundJoinVertices(
+	v: vec2,
+	a: vec2,
+	b: vec2,
+	fromDeg: number,
+	deltaDeg: number,
+	r1: number,
+	r2: number,
+	tolerance: number
+): Vertex[] {
+	// A radius or chord this small is regarded as straight by Arc, so keep it explicit
+	if (scalar.approx(r1, 0) || scalar.approx(r2, 0) || vec2.approx(a, b)) {
+		return [{command: 'L', point: b}]
+	}
+
+	if (Math.abs(r1 - r2) <= 1e-12 * Math.max(r1, r2)) {
+		return [arcVertex(v, r1, fromDeg, fromDeg + deltaDeg)]
+	}
+
+	const spiral = {
+		point: (u: number): vec2 => {
+			const theta = fromDeg + deltaDeg * u
+			const d = r1 + (r2 - r1) * u
+			return vec2.scaleAndAdd(v, vec2.direction(theta), d)
+		},
+		direction: (u: number): vec2 => {
+			const h = 1e-6
+			const p0 = spiral.point(Math.max(0, u - h))
+			const p1 = spiral.point(Math.min(1, u + h))
+			return vec2.normalize(vec2.sub(p1, p0))
+		},
+	}
+
+	return fitVertices(spiral, 0, 1, tolerance)
+}
+
+/**
+ * Join wedge at the vertex between `prev` and `next` on one side, or `null` where the
+ * parallel curves overlap instead of diverging. The two signed distances `s1` (the half
+ * width on `prev`) and `s2` (the half width on `next`) let a variable-width stroke build
+ * the wedge at the vertex's actual half width on each side; passing equal values
+ * reproduces the constant-width join.
  */
 function joinSheet(
 	prev: Segment,
 	next: Segment,
-	s: number,
-	{lineJoin, miterLimit}: ResolvedOptions
+	s1: number,
+	s2: number,
+	{lineJoin, miterLimit, tolerance}: ResolvedOptions
 ): PlanarCurve | null {
 	const v = prev.point
 	const t1 = unitTangentAt(prev, 1)
@@ -377,19 +423,21 @@ function joinSheet(
 	if (Math.abs(cr) < 1e-9) {
 		// Smooth joint: the sheets already meet along the shared normal
 		if (dot > 0) return null
-	} else if (!(cr * s < 0)) {
+	} else if (!(cr * s1 < 0)) {
 		// The parallel curves overlap on this side; nothing to fill
 		return null
 	}
 
 	const n1 = vec2.rotate90(t1)
 	const n2 = vec2.rotate90(t2)
-	const a = vec2.scaleAndAdd(v, n1, s)
-	const b = vec2.scaleAndAdd(v, n2, s)
+	const a = vec2.scaleAndAdd(v, n1, s1)
+	const b = vec2.scaleAndAdd(v, n2, s2)
 	const base: Vertex[] = [
 		{command: 'L', point: v},
 		{command: 'L', point: a},
 	]
+	const r1 = Math.abs(s1)
+	const r2 = Math.abs(s2)
 
 	if (lineJoin === 'round') {
 		const fromDeg = vec2.angle(vec2.sub(a, v))
@@ -400,22 +448,29 @@ function joinSheet(
 			const mid = vec2.direction(fromDeg + delta / 2)
 			if (vec2.dot(mid, t1) < 0) delta = -delta
 		}
-		// Arc regards a radius or chord this small as straight, so make that explicit
-		const tip =
-			scalar.approx(s, 0) || vec2.approx(a, b)
-				? ({command: 'L', point: b} as const)
-				: arcVertex(v, Math.abs(s), fromDeg, fromDeg + delta)
-		return sheet([...base, tip], [TAG_AUX, TAG_OFFSET, TAG_AUX])
+		const fitTolerance = sheetTolerance(Math.max(r1, r2), tolerance)
+		const tip = roundJoinVertices(v, a, b, fromDeg, delta, r1, r2, fitTolerance)
+		return sheet(
+			[...base, ...tip],
+			[TAG_AUX, TAG_OFFSET, ...tip.map(() => TAG_OFFSET)]
+		)
 	}
 
 	if (lineJoin === 'miter') {
-		const cosHalf = Math.sqrt(Math.max(0, (1 + dot) / 2))
-		if (cosHalf > 1e-9 && 1 / cosHalf <= miterLimit) {
-			const m = vec2.scaleAndAdd(v, vec2.add(n1, n2), s / (1 + dot))
-			return sheet(
-				[...base, {command: 'L', point: m}, {command: 'L', point: b}],
-				[TAG_AUX, TAG_OFFSET, TAG_OFFSET, TAG_AUX]
-			)
+		// Intersect the two offset edge lines; with equal widths this is the usual
+		// (n1 + n2)·s / (1 + dot) miter tip
+		const den = cross2(t1, t2)
+		if (Math.abs(den) > 1e-12) {
+			const lambda = cross2(vec2.sub(b, a), t2) / den
+			const m = vec2.scaleAndAdd(a, t1, lambda)
+			const miterLength = vec2.distance(m, v)
+			// The miter length is measured against the wider side's half width
+			if (miterLength / Math.max(r1, r2) <= miterLimit) {
+				return sheet(
+					[...base, {command: 'L', point: m}, {command: 'L', point: b}],
+					[TAG_AUX, TAG_OFFSET, TAG_OFFSET, TAG_AUX]
+				)
+			}
 		}
 	}
 
@@ -490,7 +545,7 @@ export function curveSheets(
 		const next =
 			i + 1 < segs.length ? segs[i + 1] : curve.closed ? segs[0] : null
 		if (next) {
-			const join = taggedSheet(joinSheet(seg, next, s, options), seg.attrs)
+			const join = taggedSheet(joinSheet(seg, next, s, s, options), seg.attrs)
 			if (join) out.push(join)
 		}
 	})
@@ -782,8 +837,12 @@ function variableCurveSheets(
 			i + 1 < segs.length ? segs[i + 1] : curve.closed ? segs[0] : null
 		const distance = s(1)
 		if (next && distance !== 0) {
+			// The wedge takes the actual half width on each side of the vertex. Both read
+			// the same vertex width, but keeping them separate makes the join follow every
+			// sheet even where a segment starts from a zero-width end.
+			const nextDistance = distanceOf(next)(0)
 			const join = taggedSheet(
-				joinSheet(seg, next, distance, options),
+				joinSheet(seg, next, distance, nextDistance, options),
 				seg.attrs
 			)
 			if (join) out.push(join)

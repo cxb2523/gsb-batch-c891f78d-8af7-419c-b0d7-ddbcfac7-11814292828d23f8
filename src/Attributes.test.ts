@@ -795,6 +795,251 @@ describe('offsetStroke with varying widths', () => {
 		expect(inside(q, [21, 78.5])).toBe(true)
 	})
 
+	/**
+	 * Signed clearance of a point to a polyline stroke whose per-vertex widths are known:
+	 * positive inside the swept disks, negative outside. Segment pieces are given as a
+	 * start point/width and end point/width.
+	 */
+	const clearance = (
+		pieces: {from: vec2; to: vec2; w0: number; w1: number}[],
+		q: vec2
+	): number => {
+		let best = -Infinity
+		for (const {from, to, w0, w1} of pieces) {
+			const ab = vec2.sub(to, from)
+			const len2 = vec2.squaredLength(ab)
+			const t =
+				len2 === 0
+					? 0
+					: Math.max(0, Math.min(1, vec2.dot(vec2.sub(q, from), ab) / len2))
+			const foot = vec2.lerp(from, to, t)
+			const half = (w0 + (w1 - w0) * t) / 2
+			best = Math.max(best, half - vec2.distance(foot, q))
+		}
+		return best
+	}
+
+	describe('continuous outline of a variable-width stroke', () => {
+		it('keeps every polyline corner closed for all join styles', () => {
+			const p: Path = {
+				curves: [
+					{
+						closed: false,
+						vertices: [
+							{command: 'L', point: [0, 0], attrs: {w: 4}},
+							{command: 'L', point: [50, 0], attrs: {w: 24}},
+							{command: 'L', point: [50, 50], attrs: {w: 4}},
+							{command: 'L', point: [90, 60], attrs: {w: 16}},
+						],
+					},
+				],
+			}
+			for (const lineJoin of ['miter', 'round', 'bevel'] as const) {
+				const q = Path.offsetStroke(p, 'w', {lineJoin})
+				expect(q.curves.length).toBe(1)
+				expect(q.curves.every(c => c.closed)).toBe(true)
+				// The outline stays one finite loop with no detached sliver
+				expect(
+					q.curves.every(c =>
+						c.vertices.every(v => v.point.every(Number.isFinite))
+					)
+				).toBe(true)
+			}
+		})
+
+		it('matches the swept-disk region around a variable-width corner', () => {
+			const p: Path = {
+				curves: [
+					{
+						closed: false,
+						vertices: [
+							{command: 'L', point: [0, 0], attrs: {w: 4}},
+							{command: 'L', point: [50, 0], attrs: {w: 20}},
+							{command: 'L', point: [50, 50], attrs: {w: 4}},
+						],
+					},
+				],
+			}
+			const pieces = [
+				{from: [0, 0] as vec2, to: [50, 0] as vec2, w0: 4, w1: 20},
+				{from: [50, 0] as vec2, to: [50, 50] as vec2, w0: 20, w1: 4},
+			]
+			// Probe along the segment bodies, away from both the end caps and the corner
+			// wedge: every join style must cover the swept disks there and nothing beyond.
+			const probes: vec2[] = []
+			for (let x = 4; x <= 44; x += 4) probes.push([x, 0])
+			for (let y = 8; y <= 44; y += 4) probes.push([50, y])
+
+			for (const lineJoin of ['miter', 'round', 'bevel'] as const) {
+				const q = Path.offsetStroke(p, 'w', {lineJoin})
+				for (const pt of probes) {
+					expect(clearance(pieces, pt)).toBeGreaterThan(0)
+					expect(inside(q, pt)).toBe(true)
+				}
+				// A point clearly beyond every swept disk stays outside
+				const beyond: vec2[] = [
+					[20, -13],
+					[40, -13],
+					[63, 20],
+					[63, 40],
+				]
+				for (const pt of beyond) {
+					expect(clearance(pieces, pt)).toBeLessThan(-0.5)
+					expect(inside(q, pt)).toBe(false)
+				}
+				// The corner itself at its full half width is always covered
+				expect(inside(q, [50, -9])).toBe(true)
+			}
+		})
+
+		it('builds the join wedge at the actual half width on each side', () => {
+			// Two vertices collapse onto one point after zero-length segments are removed,
+			// so the two surviving segments leave the corner with different half widths.
+			const p: Path = {
+				curves: [
+					{
+						closed: false,
+						vertices: [
+							{command: 'L', point: [0, 0], attrs: {w: 20}},
+							{command: 'L', point: [50, 0], attrs: {w: 20}},
+							{command: 'L', point: [50, 0], attrs: {w: 4}},
+							{command: 'L', point: [50, 50], attrs: {w: 4}},
+						],
+					},
+				],
+			}
+			const pieces = [
+				{from: [0, 0] as vec2, to: [50, 0] as vec2, w0: 20, w1: 20},
+				{from: [50, 0] as vec2, to: [50, 50] as vec2, w0: 4, w1: 4},
+			]
+			for (const lineJoin of ['miter', 'round', 'bevel'] as const) {
+				const q = Path.offsetStroke(p, 'w', {lineJoin})
+				expect(q.curves.every(c => c.closed)).toBe(true)
+				// Nothing may protrude beyond the wider (half width 10) segment body
+				const outside: vec2[] = [
+					[56, -9.5],
+					[57, -9],
+					[58, -8],
+					[56, -11],
+				]
+				for (const pt of outside) {
+					expect(clearance(pieces, pt)).toBeLessThan(-0.4)
+					expect(inside(q, pt)).toBe(false)
+				}
+				// The thin segment stays covered right up to its own half width
+				expect(inside(q, [52, 1])).toBe(true)
+			}
+			// A round join between two different radii is a fitted spiral, not a circular arc
+			const round = Path.offsetStroke(p, 'w', {lineJoin: 'round'})
+			expect(
+				round.curves.some(c => c.vertices.some(v => v.command === 'C'))
+			).toBe(true)
+		})
+
+		it('caps open ends at the actual end half width for every cap style', () => {
+			// Start half width 3, end half width 12 on a horizontal line (normal is vertical)
+			const p = Path.setAttribute(Path.line([10, 50], [90, 50]), 'w', v =>
+				v.point[0] === 10 ? 6 : 24
+			)
+
+			const butt = Path.offsetStroke(p, 'w', {lineCap: 'butt'})
+			expect(inside(butt, [10.5, 52.5])).toBe(true)
+			expect(inside(butt, [89.5, 61])).toBe(true)
+			expect(inside(butt, [102, 50])).toBe(false)
+
+			const square = Path.offsetStroke(p, 'w', {lineCap: 'square'})
+			// Square cap extends by the local half width (3 at the start, 12 at the end)
+			// along the tangent
+			expect(inside(square, [7.5, 50])).toBe(true)
+			expect(inside(square, [102, 50])).toBe(true)
+			expect(inside(square, [103, 50])).toBe(false)
+			expect(inside(square, [7.5, 54])).toBe(false)
+
+			const round = Path.offsetStroke(p, 'w', {lineCap: 'round'})
+			// Round cap is a disk of the local half width
+			expect(inside(round, [7.5, 50])).toBe(true)
+			expect(inside(round, [102, 50])).toBe(true)
+			expect(inside(round, [103, 50])).toBe(false)
+			expect(inside(round, [8, 50])).toBe(true)
+		})
+
+		it('makes no cap or join at a zero-width end', () => {
+			const p = Path.setAttribute(Path.line([10, 50], [90, 50]), 'w', v =>
+				v.point[0] === 10 ? 0 : 20
+			)
+			for (const lineCap of ['butt', 'square', 'round'] as const) {
+				const q = Path.offsetStroke(p, 'w', {lineCap})
+				expect(q.curves.every(c => c.closed)).toBe(true)
+				// The stroke tapers to the zero-width point; nothing extends past it
+				expect(inside(q, [9, 50])).toBe(false)
+				expect(inside(q, [11, 50])).toBe(true)
+				// No round cap of a positive radius appears at the pointed end
+				expect(
+					q.curves.every(c =>
+						c.vertices.every(
+							v => v.command !== 'A' || Math.abs(v.point[0] - 10) > 1e-6
+						)
+					)
+				).toBe(true)
+			}
+		})
+
+		it('splits at a zero-width internal vertex without joining across it', () => {
+			const p: Path = {
+				curves: [
+					{
+						closed: false,
+						vertices: [
+							{command: 'L', point: [0, 0], attrs: {w: 20}},
+							{command: 'L', point: [50, 0], attrs: {w: 0}},
+							{command: 'L', point: [100, 0], attrs: {w: 20}},
+						],
+					},
+				],
+			}
+			const q = Path.offsetStroke(p, 'w', {
+				lineJoin: 'round',
+				lineCap: 'round',
+			})
+			// Two separate lobes, each closed, meeting only at the zero-width point
+			expect(q.curves.length).toBe(2)
+			expect(q.curves.every(c => c.closed)).toBe(true)
+			expect(inside(q, [25, 0])).toBe(true)
+			expect(inside(q, [75, 0])).toBe(true)
+			expect(inside(q, [50, 0.5])).toBe(false)
+		})
+
+		it('handles mixed uniform and variable subpaths independently', () => {
+			const p: Path = {
+				curves: [
+					{
+						closed: false,
+						vertices: [
+							{command: 'L', point: [0, 100], attrs: {w: 10}},
+							{command: 'L', point: [40, 100], attrs: {w: 10}},
+						],
+					},
+					{
+						closed: false,
+						vertices: [
+							{command: 'L', point: [0, 0], attrs: {w: 4}},
+							{command: 'L', point: [40, 0], attrs: {w: 20}},
+						],
+					},
+				],
+			}
+			const q = Path.offsetStroke(p, 'w', {lineJoin: 'round'})
+			expect(q.curves.length).toBe(2)
+			expect(q.curves.every(c => c.closed)).toBe(true)
+			// The uniform subpath keeps a constant 5-unit half width
+			expect(inside(q, [20, 104])).toBe(true)
+			expect(inside(q, [20, 106])).toBe(false)
+			// The variable subpath reaches its 10-unit half width at the wide end
+			expect(inside(q, [40, 9])).toBe(true)
+			expect(inside(q, [40, 11])).toBe(false)
+		})
+	})
+
 	it('widens around a closed curve', () => {
 		const p = Path.setAttribute(
 			Path.subdivide(Path.circle([50, 50], 20), 4),
