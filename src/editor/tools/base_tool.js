@@ -12,6 +12,7 @@ class BaseTool {
   down(_texture, _part, _x, _y, _pointerButton) {}
   move(_part, _x, _y, _pointerButton) {}
   up(_x, _y) {}
+  onDeselect() {}
   check(_parts, _event) { return true; }
   
   getCursorStyle(editor) {

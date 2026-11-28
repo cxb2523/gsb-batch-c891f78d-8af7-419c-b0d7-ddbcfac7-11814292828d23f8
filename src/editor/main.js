@@ -305,6 +305,10 @@ class Editor extends LitElement {
   selectTool(tool, wasActive) {
     if (!this.tools.includes(tool)) { return false; }
 
+    if (this.currentTool && this.currentTool !== tool) {
+      this.currentTool.onDeselect();
+    }
+
     this.currentTool = tool;
     this.config.set("selectedTool", tool.properties.id);
     this.dispatchEvent(new CustomEvent("select-tool", {detail: {tool, wasActive}}));

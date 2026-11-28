@@ -313,6 +313,13 @@ class Controls {
     editor.addEventListener("pointerdown", this.onPointerDown.bind(this));
     editor.addEventListener("pointermove", this.onPointerMove.bind(this));
     editor.addEventListener("pointerup", this.onPointerUp.bind(this));
+    editor.addEventListener("pointercancel", this.onPointerUp.bind(this));
+
+    // Catch pointer releases that happen outside the editor element, so a
+    // stroke (and any transient tool state) never outlives the press.
+    document.addEventListener("pointerup", event => {
+      if (this.drawing || this.drawOnPointerUp) { this.onPointerUp(event); }
+    });
 
     editor.addEventListener("contextmenu", event => {
       if (!this.targetingModel) { return; }
@@ -325,6 +332,7 @@ class Controls {
 
     document.addEventListener("blur", event => {
       this._checkEyedropper(event);
+      if (this.drawing || this.drawOnPointerUp) { this.onPointerUp(event); }
     })
   }
 
