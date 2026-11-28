@@ -1,0 +1,33 @@
+# ── 本地工程产物 ────────────────────────────────────────────────
+node_modules/
+*.tgz
+releases/*.tgz
+_backup/
+_shots*/
+_edgetmp/
+_reverse_check/
+profile-backup/
+_tmp_*/
+_开工简报.md
+_开工简报.历史/
+_项目卡.md
+
+# ── 仅本地保留的开发期素材（不进仓库、不进发布包）────────────────
+# 原始录音工程、制作参考图与母带；说明见 THIRD-PARTY-NOTICES.md
+package/tools/final-voice/
+package/tools/reference/
+package/tools/_bgm/
+package/tools/_voice/
+# Wallpaper Engine 参考素材（本地复刻用，体量大且含第三方资源）
+3396722575/
+
+# ── 系统与编辑器 ───────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 安装包构建产物
+releases/*.zip
+releases/*.zip.sha256
+_installer_build/
