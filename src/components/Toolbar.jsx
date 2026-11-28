@@ -1,4 +1,4 @@
-import { useContext, memo } from "react";
+import { useContext, useState, useEffect, memo } from "react";
 import { sequenceList } from "../constants/config";
 import { Context } from "../Provider";
 import "./Toolbar.css";
@@ -30,8 +30,22 @@ const ToolBar = ({
     setStartTime(null);
   }
 
+  const [bpmInput, setBpmInput] = useState(String(BPM));
+
+  // Re-sync the text field only when the committed BPM no longer
+  // matches what the user typed (e.g. external change), so typing
+  // intermediate values like "1." is not interrupted.
+  useEffect(() => {
+    setBpmInput((current) => (Number(current) === BPM ? current : String(BPM)));
+  }, [BPM]);
+
   function updateBPM(e) {
-    setBPM(e.target.value);
+    const value = e.target.value;
+    setBpmInput(value);
+    const parsed = Number(value);
+    if (value.trim() !== "" && Number.isFinite(parsed) && parsed > 0) {
+      setBPM(parsed);
+    }
   }
 
   return (
@@ -79,7 +93,7 @@ const ToolBar = ({
         className="form_element input_bpm"
         id="bpm"
         type="text"
-        value={BPM}
+        value={bpmInput}
         onChange={updateBPM}
       />
       <label className="label_bpm" htmlFor="bpm">

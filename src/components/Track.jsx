@@ -1,5 +1,4 @@
-import { memo } from "react";
-import useSound from "../hooks/useSound";
+import { memo, useCallback } from "react";
 import Note from "./Note";
 import "./Track.css";
 
@@ -9,9 +8,9 @@ const Track = ({
   title,
   noteCount,
   onNotes,
-  soundFilePath,
+  playTrack,
 }) => {
-  const [play] = useSound(soundFilePath);
+  const play = useCallback(() => playTrack(trackID), [playTrack, trackID]);
 
   const notes = [...Array(noteCount)].map((el, i) => {
     const isNoteOn = onNotes.indexOf(i) !== -1;

@@ -1,4 +1,4 @@
-import { useContext, useEffect, memo } from "react";
+import { useContext, memo } from "react";
 import classNames from "classnames";
 import { Context } from "../Provider";
 import "./Note.css";
@@ -10,14 +10,7 @@ const Note = ({ trackID, stepID, isNoteOn, isNoteOnCurrentStep, play }) => {
     playing: isNoteOn && isNoteOnCurrentStep,
   });
 
-  useEffect(() => {
-    if (isNoteOn && isNoteOnCurrentStep) {
-      play();
-    }
-  }, [isNoteOn, isNoteOnCurrentStep, play]);
-
-  const noteClicked = (e) => {
-    e.target.classList.toggle("on");
+  const noteClicked = () => {
     toggleNote({ trackID, stepID });
     play();
   };

@@ -1,4 +1,4 @@
-import React, { useReducer, createContext } from 'react'
+import { useReducer, createContext } from 'react'
 import { sequenceList } from './constants/config'
 
 const Context = createContext({

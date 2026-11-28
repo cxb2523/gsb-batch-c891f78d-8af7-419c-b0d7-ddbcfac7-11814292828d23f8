@@ -4,15 +4,17 @@ class Sound {
         const isSafari = !!navigator.userAgent.match(/safari/i) && !navigator.userAgent.match(/chrome/i) && typeof document.body.style.webkitFilter !== "undefined"
         const AudioContext = window.AudioContext || window.webkitAudioContext || window.MozAudioContext
         this.audioContext = new AudioContext()
+        this.disposed = false
         if (isSafari) {
             this.isSafariFixed = false
             this.boundSafariFix = this.safariFix.bind(this)
             window.addEventListener('click', this.boundSafariFix, false)
         }
-        if (!this.buffer) this.loadSound(path)
+        this.loadSound(path)
     }
 
     safariFix() {
+        if (this.disposed) return
         if (this.isSafariFixed) {
             window.removeEventListener('click', this.boundSafariFix, false)
             return
@@ -33,9 +35,11 @@ class Sound {
         this.path = path
         const response = await fetch(path)
         const arrayBuffer = await response.arrayBuffer()
+        if (this.disposed) return
         const audioBuffer = await this.decodeAudioDataAsync(
             this.audioContext, arrayBuffer
         )
+        if (this.disposed) return
         this.buffer = audioBuffer
     }
 
@@ -50,6 +54,7 @@ class Sound {
     }
 
     play(gainValue = 1, rateValue = 1) {
+        if (this.disposed || !this.buffer || !this.audioContext || this.audioContext.state === 'closed') return
         this.audioContext.resume()
         const gain = this.audioContext.createGain()
         const sound = this.audioContext.createBufferSource()
@@ -60,6 +65,24 @@ class Sound {
         gain.connect(this.recorderNode)
         gain.connect(this.audioContext.destination)
         sound.start(0)
+    }
+
+    dispose() {
+        if (this.disposed) return
+        this.disposed = true
+        if (this.boundSafariFix) {
+            window.removeEventListener('click', this.boundSafariFix, false)
+            this.boundSafariFix = null
+        }
+        this.buffer = null
+        if (this.recorderNode) {
+            this.recorderNode.disconnect()
+            this.recorderNode = null
+        }
+        if (this.audioContext && this.audioContext.state !== 'closed') {
+            this.audioContext.close()
+        }
+        this.audioContext = null
     }
 }
 
