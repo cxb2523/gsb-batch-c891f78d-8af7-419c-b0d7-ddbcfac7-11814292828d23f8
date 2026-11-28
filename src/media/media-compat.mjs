@@ -13,26 +13,47 @@ const ffmpeg =
     }
   })();
 
+// Conversions started by the same playback session supersede each other. Keeping them here lets a replacement
+// request terminate the previous subprocess and wait for it to exit before starting a new one.
+const conversions = new Map();
+const sessionPattern = /^[A-Za-z0-9_-]{1,128}$/;
+
+// Live FFmpeg processes, exposed for diagnostics and lifecycle tests.
+export const activeFfmpegProcesses = new Set();
+
+function track(child) {
+  activeFfmpegProcesses.add(child);
+  child.once('close', () => activeFfmpegProcesses.delete(child));
+  child.once('error', () => activeFfmpegProcesses.delete(child));
+  return child;
+}
+
+export function validConversionSession(value) {
+  return typeof value === 'string' && sessionPattern.test(value);
+}
+
 function openMedia(url, signal, input = [], output = [], subtitleCount = 0) {
-  return spawn(
-    ffmpeg,
-    [
-      '-hide_banner',
-      '-nostdin',
-      '-protocol_whitelist',
-      'http,tcp',
-      '-rw_timeout',
-      '15000000',
-      '-analyzeduration',
-      '1000000',
-      '-probesize',
-      '1048576',
-      ...input,
-      '-i',
-      url,
-      ...output,
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe', ...Array(subtitleCount).fill('pipe')], windowsHide: true, signal },
+  return track(
+    spawn(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-nostdin',
+        '-protocol_whitelist',
+        'http,tcp',
+        '-rw_timeout',
+        '15000000',
+        '-analyzeduration',
+        '1000000',
+        '-probesize',
+        '1048576',
+        ...input,
+        '-i',
+        url,
+        ...output,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe', ...Array(subtitleCount).fill('pipe')], windowsHide: true, signal },
+    ),
   );
 }
 
@@ -102,92 +123,121 @@ export async function inspectCompatibleMedia(url, signal, { preserveVideo = fals
   return { duration, video, codec, audio: audio ? (audio === 'aac' ? 'copy' : 'aac') : null, subtitles };
 }
 
-export async function sendCompatibleMedia(url, start, media, signal, res) {
-  const startedAt = performance.now();
+export async function sendCompatibleMedia(url, start, media, signal, res, session) {
   const { video, audio, subtitles } = media;
-  // Reuse the original video and its timestamps so the browser can seek on the original timeline.
-  const audioArgs =
-    audio === 'copy'
-      ? ['-map', '0:a:0', '-c:a', 'copy']
-      : audio
-        ? ['-map', '0:a:0', '-c:a', 'aac', '-ac', '2', '-b:a', '192k']
-        : [];
-  const child = openMedia(
-    url,
-    signal,
-    ['-loglevel', 'error', '-ss', String(start), '-copyts', '-noaccurate_seek'],
-    [
-      '-map',
-      '0:v:0',
-      ...audioArgs,
-      '-map_chapters',
-      '-1',
-      '-c:v',
-      'copy',
-      '-tag:v',
-      video === 'hevc' ? 'hvc1' : 'avc1',
-      '-avoid_negative_ts',
-      'disabled',
-      '-movflags',
-      '+delay_moov+default_base_moof+frag_keyframe',
-      '-frag_duration',
-      '500000',
-      '-f',
-      'mp4',
-      'pipe:1',
-      ...subtitles.flatMap(({ index }, i) => [
+  const sessionController = new AbortController();
+  let registration;
+  if (session) {
+    let resolveDone;
+    const done = new Promise(resolve => {
+      resolveDone = resolve;
+    });
+    registration = { abort: () => sessionController.abort(), done, resolve: resolveDone };
+    // Take over the session immediately so any later replacement supersedes this request, then wait for the
+    // previous conversion to fully release its subprocess before spawning a new one.
+    const previous = conversions.get(session);
+    conversions.set(session, registration);
+    if (previous) {
+      previous.abort();
+      await previous.done;
+    }
+  }
+  const combined = AbortSignal.any([signal, sessionController.signal]);
+  const startedAt = performance.now();
+  try {
+    // The client may already be gone while we waited for a superseded conversion to exit.
+    combined.throwIfAborted();
+    // Reuse the original video and its timestamps so the browser can seek on the original timeline.
+    const audioArgs =
+      audio === 'copy'
+        ? ['-map', '0:a:0', '-c:a', 'copy']
+        : audio
+          ? ['-map', '0:a:0', '-c:a', 'aac', '-ac', '2', '-b:a', '192k']
+          : [];
+    const child = openMedia(
+      url,
+      combined,
+      ['-loglevel', 'error', '-ss', String(start), '-copyts', '-noaccurate_seek'],
+      [
         '-map',
-        `0:${index}`,
+        '0:v:0',
+        ...audioArgs,
         '-map_chapters',
         '-1',
-        '-c:s',
-        'webvtt',
-        '-flush_packets',
-        '1',
+        '-c:v',
+        'copy',
+        '-tag:v',
+        video === 'hevc' ? 'hvc1' : 'avc1',
+        '-avoid_negative_ts',
+        'disabled',
+        '-movflags',
+        '+delay_moov+default_base_moof+frag_keyframe',
+        '-frag_duration',
+        '500000',
         '-f',
-        'webvtt',
-        `pipe:${i + 3}`,
-      ]),
-    ],
-    subtitles.length,
-  );
-  await sendEncodedMedia(
-    child,
-    subtitles,
-    subtitles.length ? 'application/octet-stream' : 'video/mp4',
-    signal,
-    res,
-    startedAt,
-  );
+        'mp4',
+        'pipe:1',
+        ...subtitles.flatMap(({ index }, i) => [
+          '-map',
+          `0:${index}`,
+          '-map_chapters',
+          '-1',
+          '-c:s',
+          'webvtt',
+          '-flush_packets',
+          '1',
+          '-f',
+          'webvtt',
+          `pipe:${i + 3}`,
+        ]),
+      ],
+      subtitles.length,
+    );
+    await sendEncodedMedia(
+      child,
+      subtitles,
+      subtitles.length ? 'application/octet-stream' : 'video/mp4',
+      combined,
+      res,
+      startedAt,
+    );
+  } finally {
+    if (registration) {
+      if (conversions.get(session) === registration) conversions.delete(session);
+      registration.resolve();
+    }
+  }
 }
 
 export async function sendFlvRemux(sourceStream, signal, res) {
-  const child = spawn(
-    ffmpeg,
-    [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-nostdin',
-      '-f',
-      'flv',
-      '-i',
-      'pipe:0',
-      '-map',
-      '0:v:0',
-      '-map',
-      '0:a:0?',
-      '-c:v',
-      'copy',
-      '-c:a',
-      'copy',
-      '-movflags',
-      '+empty_moov+default_base_moof+frag_keyframe',
-      '-f',
-      'mp4',
-      'pipe:1',
-    ],
-    { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal },
+  const child = track(
+    spawn(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-f',
+        'flv',
+        '-i',
+        'pipe:0',
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'copy',
+        '-movflags',
+        '+empty_moov+default_base_moof+frag_keyframe',
+        '-f',
+        'mp4',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal },
+    ),
   );
   child.stdin.on('error', () => {});
   sourceStream.on('error', () => child.stdin.end());
@@ -197,6 +247,29 @@ export async function sendFlvRemux(sourceStream, signal, res) {
   } finally {
     sourceStream.destroy();
   }
+}
+
+// Stop the subprocess and wait for it to actually exit so no orphan keeps the upstream connection alive.
+async function terminateChild(child, closed) {
+  const settled = closed.catch(() => {});
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    child.kill(signal);
+    await Promise.race([
+      settled,
+      new Promise(resolve => {
+        const timer = setTimeout(resolve, 2000);
+        timer.unref?.();
+      }),
+    ]);
+  }
+  await Promise.race([
+    settled,
+    new Promise(resolve => {
+      const timer = setTimeout(resolve, 5000);
+      timer.unref?.();
+    }),
+  ]);
 }
 
 async function sendEncodedMedia(child, subtitles, contentType, signal, res, startedAt) {
@@ -229,7 +302,7 @@ async function sendEncodedMedia(child, subtitles, contentType, signal, res, star
       { signal },
     );
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await terminateChild(child, closed);
   }
 }
 

@@ -146,8 +146,16 @@ export async function sendMedia(token, req, res, origin, params) {
         baiduSession,
         true,
       );
-      const { sendCompatibleMedia } = await import('./media-compat.mjs');
-      return await sendCompatibleMedia(origin + input, start, grant.compatible, controller.signal, res);
+      const { sendCompatibleMedia, validConversionSession } = await import('./media-compat.mjs');
+      const session = params?.get('session');
+      return await sendCompatibleMedia(
+        origin + input,
+        start,
+        grant.compatible,
+        controller.signal,
+        res,
+        validConversionSession(session) ? session : undefined,
+      );
     }
     const options = {
       headers: outgoing,

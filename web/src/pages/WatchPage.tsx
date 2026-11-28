@@ -475,6 +475,13 @@ export function WatchPage() {
         });
       };
 
+      // A convertible stream that breaks after playback started keeps the SourceBuffer alive so the user can
+      // seek again to retry; report it visibly instead of tearing the player down or leaving it stalled.
+      const interrupt = (text: string) => {
+        if (failed || version !== playbackVersionRef.current) return;
+        setFeedback({ text: `「${line.name}」${stage}：${text}`, error: true });
+      };
+
       function startPlaybackTimer() {
         clearTimeout(playbackTimerRef.current);
         playbackTimerRef.current = setTimeout(() => {
@@ -708,7 +715,7 @@ export function WatchPage() {
           { url: media.url, compatible: media.compatible },
           controller.signal,
           play,
-          msg => fail(msg),
+          msg => (started ? interrupt(msg) : fail(msg)),
           resume,
         ).catch(error => {
           if (!controller.signal.aborted && !retryNative()) {
