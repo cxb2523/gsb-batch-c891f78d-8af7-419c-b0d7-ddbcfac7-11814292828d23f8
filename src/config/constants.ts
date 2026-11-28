@@ -40,6 +40,15 @@ export const FilterTabs = [
 
 export type FilterTabName = (typeof FilterTabs)[number]["name"];
 
+// Which state flag controls whether a filter tab's decal is visible.
+// This is the single mapping between the two switches and the store.
+export const FilterTabProperties = {
+  logoShirt: "isLogoTexture",
+  stylishShirt: "isFullTexture",
+} as const satisfies Record<FilterTabName, "isLogoTexture" | "isFullTexture">;
+
+export type FilterTabProperty = (typeof FilterTabProperties)[FilterTabName];
+
 // Decal Types
 export const DecalTypes = {
   logo: {

@@ -9,6 +9,7 @@ import { downloadCanvasToImage, reader } from "../config/helpers";
 import {
   EditorTabs,
   FilterTabs,
+  FilterTabProperties,
   DecalTypes,
   type DecalKey,
   type EditorTabName,
@@ -28,8 +29,6 @@ import type {
   GenerateResult,
 } from "../../shared/dalle";
 
-type FilterTabState = Record<FilterTabName, boolean>;
-
 // Customizer
 const Customizer = () => {
   // current snapshot state
@@ -46,36 +45,11 @@ const Customizer = () => {
   const [activeEditorTab, setActiveEditorTab] = useState<EditorTabName | "">(
     "",
   );
-  const [activeFilterTab, setActiveFilterTab] = useState<FilterTabState>({
-    logoShirt: snap.isLogoTexture,
-    stylishShirt: snap.isFullTexture,
-  });
 
-  // handle active filter tab
+  // handle active filter tab (the toggle state lives only in the store)
   const handleActiveFilterTab = (tabName: FilterTabName) => {
-    switch (tabName) {
-      // logo texture tab
-      case "logoShirt":
-        state.isLogoTexture = !activeFilterTab[tabName];
-        break;
-
-      // full texture tab
-      case "stylishShirt":
-        state.isFullTexture = !activeFilterTab[tabName];
-        break;
-
-      default:
-        state.isLogoTexture = true;
-        state.isFullTexture = false;
-    }
-
-    // after setting the state, activeFilterTab is updated
-    setActiveFilterTab((prevState) => {
-      return {
-        ...prevState,
-        [tabName]: !prevState[tabName],
-      };
-    });
+    const property = FilterTabProperties[tabName];
+    state[property] = !snap[property];
   };
 
   // handle decals
@@ -86,10 +60,8 @@ const Customizer = () => {
     // set current decal property to result
     state[decalType.stateProperty] = result;
 
-    // if filter tab is not active
-    if (!activeFilterTab[decalType.filterTab]) {
-      handleActiveFilterTab(decalType.filterTab);
-    }
+    // always reveal the decal that was just written, leaving the other switch alone
+    state[FilterTabProperties[decalType.filterTab]] = true;
   };
 
   // read file from input
@@ -253,7 +225,7 @@ const Customizer = () => {
                   key={tab.name}
                   tab={tab}
                   isFilterTab
-                  isActiveTab={activeFilterTab[tab.name]}
+                  isActiveTab={snap[FilterTabProperties[tab.name]]}
                   handleClick={() => handleActiveFilterTab(tab.name)}
                 />
               ))}
