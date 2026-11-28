@@ -15,7 +15,10 @@ type LoaderProps = {
 };
 
 class Loader extends Component<LoaderProps> {
-	/** Bumped on every mount/unmount: results of loads started before are ignored. */
+	/**
+	 * Bumped on every mount/unmount: results of loads started before are ignored, so an
+	 * unmounted Loader never gets `onJSLoad`/`onJSLoadError`.
+	 */
 	private generation = 0;
 
 	/*
@@ -27,6 +30,11 @@ class Loader extends Component<LoaderProps> {
 		const generation = ++this.generation;
 		const {src = PLAYER_LATEST} = this.props;
 
+		/*
+		 * The shared loading state is kept per URL by loadIframeApi: Loaders with the same
+		 * src wait for one request and get the same result, different src values load
+		 * independently and do not affect each other.
+		 */
 		loadIframeApi({src, id: NODE_JS_ID}).then(
 			() => {
 				generation === this.generation && this.props.onJSLoad();

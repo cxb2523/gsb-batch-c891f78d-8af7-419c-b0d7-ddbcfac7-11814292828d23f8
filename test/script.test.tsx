@@ -246,3 +246,237 @@ describe('IFrame API script loading', () => {
 		expect(getScriptTag()!.src).toBe(src);
 	});
 });
+
+const SRC_A = 'https://player.kinescope.io/v1/iframe.player.js';
+const SRC_B = 'https://player.kinescope.io/v2/iframe.player.js';
+
+/** Fails the script tag of the given URL (there may be several tags in the document). */
+async function failScriptBySrc(src: string) {
+	const tags = Array.from(scriptTags()).filter(tag => (tag as HTMLScriptElement).src === src);
+	expect(tags, `script tag for ${src}`).toHaveLength(1);
+	await act(async () => {
+		tags[0].dispatchEvent(new Event('error'));
+	});
+}
+
+/** Installs the API and fires `load` on the script tag of the given URL. */
+async function loadScriptBySrc(src: string) {
+	const api = createMockApi();
+	const tags = Array.from(scriptTags()).filter(tag => (tag as HTMLScriptElement).src === src);
+	expect(tags, `script tag for ${src}`).toHaveLength(1);
+	await act(async () => {
+		(window as any).Kinescope = {IframePlayer: api.IframePlayer};
+		tags[0].dispatchEvent(new Event('load'));
+	});
+	await tick();
+	return api;
+}
+
+describe('IFrame API script loading: state per script URL', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('same URL mounted concurrently: one request, one success for every player', async () => {
+		const onInit1 = vi.fn();
+		const onInit2 = vi.fn();
+		const onJSLoad1 = vi.fn();
+		const onJSLoad2 = vi.fn();
+		render(
+			<>
+				<KinescopePlayer
+					videoId="v1"
+					playerScriptUrl={SRC_A}
+					onJSLoad={onJSLoad1}
+					onInit={onInit1}
+				/>
+				<KinescopePlayer
+					videoId="v2"
+					playerScriptUrl={SRC_A}
+					onJSLoad={onJSLoad2}
+					onInit={onInit2}
+				/>
+			</>,
+		);
+		await tick();
+		expect(scriptTags()).toHaveLength(1);
+		expect(getScriptTag()!.src).toBe(SRC_A);
+
+		const api = await loadScriptBySrc(SRC_A);
+		expect(api.create).toHaveBeenCalledTimes(2);
+		api.pending.forEach(p => p.resolve());
+		await tick();
+		expect(onJSLoad1).toHaveBeenCalledTimes(1);
+		expect(onJSLoad2).toHaveBeenCalledTimes(1);
+		expect(onInit1).toHaveBeenCalledTimes(1);
+		expect(onInit2).toHaveBeenCalledTimes(1);
+	});
+
+	it('different URLs mounted concurrently: each one loads its own script', async () => {
+		const onInitA = vi.fn();
+		const onInitB = vi.fn();
+		render(
+			<>
+				<KinescopePlayer videoId="a" playerScriptUrl={SRC_A} onInit={onInitA} />
+				<KinescopePlayer videoId="b" playerScriptUrl={SRC_B} onInit={onInitB} />
+			</>,
+		);
+		await tick();
+		expect(scriptTags()).toHaveLength(2);
+		const sources = Array.from(scriptTags()).map(tag => (tag as HTMLScriptElement).src);
+		expect(sources).toEqual(expect.arrayContaining([SRC_A, SRC_B]));
+
+		/* loading B does not resolve the request for A and the other way round */
+		const apiB = await loadScriptBySrc(SRC_B);
+		expect(apiB.create).toHaveBeenCalledTimes(1);
+		expect(apiB.create.mock.calls[0][1].url).toBe('https://kinescope.io/embed/b');
+		expect(onInitA).not.toHaveBeenCalled();
+		expect(getScriptTag()).not.toBeNull();
+
+		const apiA = await loadScriptBySrc(SRC_A);
+		expect(apiA.create).toHaveBeenCalledTimes(1);
+		expect(apiA.create.mock.calls[0][1].url).toBe('https://kinescope.io/embed/a');
+		apiA.pending.forEach(p => p.resolve());
+		apiB.pending.forEach(p => p.resolve());
+		await tick();
+		expect(onInitA).toHaveBeenCalledTimes(1);
+		expect(onInitB).toHaveBeenCalledTimes(1);
+	});
+
+	it('a URL mounted after another URL loaded the API does not reuse the other result', async () => {
+		const onJSLoadA = vi.fn();
+		render(<KinescopePlayer videoId="a" playerScriptUrl={SRC_A} onJSLoad={onJSLoadA} />);
+		await tick();
+		const apiA = await loadScriptBySrc(SRC_A);
+		apiA.pending[0].resolve();
+		await tick();
+		expect(onJSLoadA).toHaveBeenCalledTimes(1);
+
+		/* the API is present, but it is the API of another URL: B has to be requested */
+		const onJSLoadB = vi.fn();
+		render(<KinescopePlayer videoId="b" playerScriptUrl={SRC_B} onJSLoad={onJSLoadB} />);
+		await tick();
+		const sources = Array.from(scriptTags()).map(tag => (tag as HTMLScriptElement).src);
+		expect(sources).toContain(SRC_B);
+		expect(onJSLoadB).not.toHaveBeenCalled();
+
+		const apiB = await loadScriptBySrc(SRC_B);
+		expect(apiB.create).toHaveBeenCalledTimes(1);
+		expect(apiB.create.mock.calls[0][1].url).toBe('https://kinescope.io/embed/b');
+		apiB.pending[0].resolve();
+		await tick();
+		expect(onJSLoadB).toHaveBeenCalledTimes(1);
+	});
+
+	it('failure of one URL does not clear the in-flight state of another URL', async () => {
+		const onJSLoadErrorA = vi.fn();
+		render(
+			<>
+				<KinescopePlayer videoId="a" playerScriptUrl={SRC_A} onJSLoadError={onJSLoadErrorA} />
+				<KinescopePlayer videoId="b" playerScriptUrl={SRC_B} />
+			</>,
+		);
+		await tick();
+		expect(scriptTags()).toHaveLength(2);
+
+		/* A fails on every attempt; B is still loading and must not be requested again */
+		await failScriptBySrc(SRC_A);
+		await tick(DEFAULT_RETRY_DELAY);
+		await failScriptBySrc(SRC_A);
+		await tick(DEFAULT_RETRY_DELAY);
+		await failScriptBySrc(SRC_A);
+		await tick();
+		expect(onJSLoadErrorA).toHaveBeenCalledTimes(1);
+		expect(scriptTags()).toHaveLength(1);
+		expect(getScriptTag()!.src).toBe(SRC_B);
+
+		/* B still resolves its own original request and creates its player */
+		const apiB = await loadScriptBySrc(SRC_B);
+		expect(apiB.create).toHaveBeenCalledTimes(1);
+		apiB.pending[0].resolve();
+		await tick();
+		expect(apiB.create).toHaveBeenCalledTimes(1);
+	});
+
+	it('after a failure the same URL can retry, other URLs keep their state', async () => {
+		const onJSLoadErrorA1 = vi.fn();
+		render(<KinescopePlayer videoId="a" playerScriptUrl={SRC_A} onJSLoadError={onJSLoadErrorA1} />);
+		await tick();
+		await failScriptBySrc(SRC_A);
+		await tick(DEFAULT_RETRY_DELAY);
+		await failScriptBySrc(SRC_A);
+		await tick(DEFAULT_RETRY_DELAY);
+		await failScriptBySrc(SRC_A);
+		await tick();
+		expect(onJSLoadErrorA1).toHaveBeenCalledTimes(1);
+		expect(scriptTags()).toHaveLength(0);
+
+		/* a new mount of B starts its own load */
+		const onJSLoadB = vi.fn();
+		render(<KinescopePlayer videoId="b" playerScriptUrl={SRC_B} onJSLoad={onJSLoadB} />);
+		await tick();
+		expect(scriptTags()).toHaveLength(1);
+		expect(getScriptTag()!.src).toBe(SRC_B);
+
+		/* a new mount of A retries A and does not touch B */
+		const onInitA2 = vi.fn();
+		render(<KinescopePlayer videoId="a2" playerScriptUrl={SRC_A} onInit={onInitA2} />);
+		await tick();
+		expect(scriptTags()).toHaveLength(2);
+
+		const apiA2 = await loadScriptBySrc(SRC_A);
+		expect(apiA2.create).toHaveBeenCalledTimes(1);
+		apiA2.pending[0].resolve();
+		await tick();
+		expect(onInitA2).toHaveBeenCalledTimes(1);
+		expect(onJSLoadB).not.toHaveBeenCalled();
+
+		const apiB = await loadScriptBySrc(SRC_B);
+		expect(apiB.create).toHaveBeenCalledTimes(1);
+		apiB.pending[0].resolve();
+		await tick();
+		expect(onJSLoadB).toHaveBeenCalledTimes(1);
+	});
+
+	it('unmounted player gets neither onJSLoad nor onJSLoadError for its URL', async () => {
+		const onJSLoad = vi.fn();
+		const onJSLoadError = vi.fn();
+		const {unmount} = render(
+			<KinescopePlayer
+				videoId="a"
+				playerScriptUrl={SRC_A}
+				onJSLoad={onJSLoad}
+				onJSLoadError={onJSLoadError}
+			/>,
+		);
+		await tick();
+		unmount();
+
+		const api = createMockApi();
+		const tag = getScriptTag()!;
+		await act(async () => {
+			(window as any).Kinescope = {IframePlayer: api.IframePlayer};
+			tag.dispatchEvent(new Event('load'));
+		});
+		await tick();
+		expect(onJSLoad).not.toHaveBeenCalled();
+		expect(onJSLoadError).not.toHaveBeenCalled();
+
+		/* failure of an unmounted Loader's URL is silent as well */
+		const {unmount: unmount2} = render(
+			<KinescopePlayer videoId="b" playerScriptUrl={SRC_B} onJSLoadError={onJSLoadError} />,
+		);
+		await tick();
+		unmount2();
+		await failScriptBySrc(SRC_B);
+		await tick(DEFAULT_RETRY_DELAY);
+		await failScriptBySrc(SRC_B);
+		await tick(DEFAULT_RETRY_DELAY);
+		await failScriptBySrc(SRC_B);
+		await tick();
+		expect(onJSLoadError).not.toHaveBeenCalled();
+	});
+});

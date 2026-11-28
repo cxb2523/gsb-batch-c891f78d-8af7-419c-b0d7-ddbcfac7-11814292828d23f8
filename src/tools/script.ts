@@ -20,16 +20,55 @@ export const DEFAULT_RETRY_DELAY = 1000;
 export const DEFAULT_TIMEOUT = 15000;
 
 /**
- * Loading state is shared by every player on the page.
- * - pending/resolved promise: every player waits for it and gets the same result;
- * - `null`: nothing is loading, the next player starts a new load.
- * After a failure the promise is reset, so the next player can try again
- * without reloading the page.
+ * Loading state is shared by every player on the page and kept separately per script URL.
+ * - `Map<src, Promise>`: concurrent mounts with the same URL wait for one request and get
+ *   the same result; the promise of a successful load is kept for the later mounts;
+ * - `shared.get(src)` is absent while nothing is loading (or after a failure) for that URL,
+ *   so the next mount with the same URL starts a new load without reloading the page;
+ * - a URL never reuses the result of another URL and never clears the entry of another URL.
  */
-let shared: Promise<void> | null = null;
+const shared = new Map<string, Promise<void>>();
+
+/**
+ * URL of the script that loaded the API; `null` before any load and when the API was
+ * loaded by a script inserted outside this module. Tells whether the API being present
+ * satisfies a request for a particular URL or only for another one.
+ */
+let loadedSrc: string | null = null;
+
+/**
+ * `<script>` tags inserted by this module. Several URLs can be loading at once and their
+ * tags share the same `id`, so the tags are tracked to never wait for or remove a tag
+ * owned by another URL as if it were a foreign one.
+ */
+let ownScripts = new WeakSet<HTMLScriptElement>();
 
 function isApiLoaded(): boolean {
 	return !!window.Kinescope?.IframePlayer;
+}
+
+/** The API is present and was not loaded by a script of another URL. */
+function isApiLoadedFor(src: string): boolean {
+	return isApiLoaded() && (loadedSrc === null || loadedSrc === src);
+}
+
+/**
+ * A tag with our `id` that was inserted outside this module. Our own tags are skipped:
+ * they belong to a load already tracked by `shared` / started by this module.
+ */
+function findForeignScript(id: string): Element | null {
+	const elements = document.querySelectorAll(`#${id}`);
+	for (let i = 0; i < elements.length; i++) {
+		if (!ownScripts.has(elements[i] as HTMLScriptElement)) {
+			return elements[i];
+		}
+	}
+	return null;
+}
+
+function removeOwnScript(script: HTMLScriptElement) {
+	script.remove();
+	ownScripts.delete(script);
 }
 
 function delay(ms: number) {
@@ -69,7 +108,7 @@ function apiNotFoundError(src: string) {
 }
 
 async function loadOnce({src, id, timeout = DEFAULT_TIMEOUT}: ScriptLoadOptions): Promise<void> {
-	if (isApiLoaded()) {
+	if (isApiLoadedFor(src)) {
 		return;
 	}
 
@@ -78,8 +117,10 @@ async function loadOnce({src, id, timeout = DEFAULT_TIMEOUT}: ScriptLoadOptions)
 	 * whether it is still loading or has already failed, so wait for `load`/`error`
 	 * with a timeout and remove it only after an error or timeout: removing a tag
 	 * that is still loading would load the script twice.
+	 * Tags inserted by this module for other URLs are skipped: they are tracked by
+	 * their own entry in `shared` and must not be treated as foreign.
 	 */
-	const foreign = document.getElementById(id);
+	const foreign = findForeignScript(id);
 	if (foreign) {
 		if (foreign instanceof HTMLScriptElement) {
 			try {
@@ -88,6 +129,7 @@ async function loadOnce({src, id, timeout = DEFAULT_TIMEOUT}: ScriptLoadOptions)
 				// handled below: the tag is removed and the script is loaded again
 			}
 			if (isApiLoaded()) {
+				/* It is unknown which URL loaded the API, so no URL claims it. */
 				return;
 			}
 		}
@@ -103,17 +145,19 @@ async function loadOnce({src, id, timeout = DEFAULT_TIMEOUT}: ScriptLoadOptions)
 	 * replaces the earlier one), and a next attempt that finds the API loaded does nothing.
 	 */
 	const loaded = waitForScript(script, timeout);
+	ownScripts.add(script);
 	document.body.appendChild(script);
 	try {
 		await loaded;
 	} catch (e) {
-		script.remove();
+		removeOwnScript(script);
 		throw e;
 	}
 	if (!isApiLoaded()) {
-		script.remove();
+		removeOwnScript(script);
 		throw apiNotFoundError(src);
 	}
+	loadedSrc = src;
 }
 
 function loadWithRetries(options: ScriptLoadOptions, attempt = 0): Promise<void> {
@@ -127,27 +171,36 @@ function loadWithRetries(options: ScriptLoadOptions, attempt = 0): Promise<void>
 }
 
 /**
- * Loads Kinescope IFrame API once per page.
- * All callers share one promise, so every waiting player gets either success or the error.
- * After a failure the state is reset and the next call loads the script again.
+ * Loads Kinescope IFrame API per script URL.
+ * Concurrent callers with the same URL share one promise, so every waiting player gets
+ * either the same success or the same error; a URL never reuses the result of another URL.
+ * After a failure only the entry of the failed URL is reset, so the next mount with that
+ * URL loads the script again while loads of other URLs stay untouched.
  */
 export function loadIframeApi(options: ScriptLoadOptions): Promise<void> {
-	if (isApiLoaded()) {
+	const {src} = options;
+	if (isApiLoadedFor(src)) {
 		return Promise.resolve();
 	}
-	if (!shared) {
-		const current = loadWithRetries(options).catch(e => {
-			if (shared === current) {
-				shared = null;
-			}
-			throw e;
-		});
-		shared = current;
+
+	const current = shared.get(src);
+	if (current) {
+		return current;
 	}
-	return shared;
+
+	const pending = loadWithRetries(options).catch(e => {
+		if (shared.get(src) === pending) {
+			shared.delete(src);
+		}
+		throw e;
+	});
+	shared.set(src, pending);
+	return pending;
 }
 
 /** @internal For tests only. */
 export function resetIframeApiLoader() {
-	shared = null;
+	shared.clear();
+	loadedSrc = null;
+	ownScripts = new WeakSet<HTMLScriptElement>();
 }

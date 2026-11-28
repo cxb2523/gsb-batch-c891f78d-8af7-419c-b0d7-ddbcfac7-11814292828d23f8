@@ -276,7 +276,7 @@ export default Player;
   </tr>
   <tr>
       <td>playerScriptUrl</td>
-      <td>string — IFrame API script URL. The first player on the page that loads the script defines it</td>
+      <td>string — IFrame API script URL. Players with the same URL share one load; players with different URLs load their own script independently</td>
       <td>https://player.kinescope.io/latest/iframe.player.js</td>
       <td>No</td>
   </tr>
@@ -387,7 +387,7 @@ type Theme = {
   </tr>
   <tr>
       <td>onJSLoadError</td>
-      <td>JSLoadError (Event | Error) — IFrame API script failed to load: 3 attempts, each fails on a network error or after 15 s without an answer. Every mounted player waiting for the script gets it; the next mounted player loads the script again</td>
+      <td>JSLoadError (Event | Error) — IFrame API script failed to load: 3 attempts, each fails on a network error or after 15 s without an answer. Every mounted player waiting for the same script URL gets it; a later mount with that URL loads the script again</td>
   </tr>
   <tr>
       <td>onInit</td>
