@@ -278,10 +278,25 @@ class BasicGraph {
     private animationCompleted: boolean = false;
 
     /**
-     * Tracks whether an animation is currently in progress.
-     * Prevents multiple animation loops from running simultaneously.
+     * The id of the animation frame request currently driving the entry
+     * animation. `null` when no animation is in progress (never started,
+     * cancelled or completed).
+     *
+     * This is the single piece of frame state shared by draw(),
+     * removeLineByLabel() and destroy(): any of them must cancel the pending
+     * frame before rebuilding {@link lines} so that no stale callback can
+     * redraw old Line instances.
      */
-    private isAnimating: boolean = false;
+    private animationFrameId: number | null = null;
+
+    /**
+     * Token identifying the active animation run. Every (re)start increments
+     * it; a scheduled callback whose token no longer matches belongs to a
+     * superseded run and must not draw. This guards against environments where
+     * `cancelAnimationFrame` does not prevent an already queued callback from
+     * firing.
+     */
+    private animationGeneration: number = 0;
 
     lengths: Lengths = {
         xBegin: 0,
@@ -410,8 +425,18 @@ class BasicGraph {
             }
         }
 
-        // re-draw the graph regardless if a line was found found or not
-        this.draw();
+        if (foundLine) {
+            // Re-draw the graph. draw() cancels any in-progress animation and
+            // restarts the entry animation against the rebuilt set of lines.
+            this.draw();
+        } else {
+            // Nothing to redraw, but a running animation still holds the old
+            // frame state. Cancel it so no loop keeps running after the failed
+            // removal, then render the current lines statically.
+            this.#cancelAnimation();
+            this.animationCompleted = true;
+            this.draw();
+        }
 
         assert(
             foundLine,
@@ -803,17 +828,18 @@ class BasicGraph {
         this.#drawLabels();
         this.#drawAxisGrid();
 
-        // Create line instances now (after all setup is complete)
+        // Create line instances now (after all setup is complete). Any in-progress
+        // animation still references the previous Line instances, so cancel its
+        // pending frame first; the new set is the only frame state from here on.
+        this.#cancelAnimation();
         this.lines = this.#createLines();
 
-        // If animation is enabled, hasn't completed yet, and isn't already running, start it
-        if (
-            this.options.animation?.enabled &&
-            !this.animationCompleted &&
-            !this.isAnimating
-        ) {
+        // If animation is enabled and the initial animation hasn't completed yet,
+        // (re)start it against the freshly built lines. This also restarts the
+        // entry animation when draw() is called again mid-animation.
+        if (this.options.animation?.enabled && !this.animationCompleted) {
             this.#runAnimation();
-        } else if (!this.isAnimating) {
+        } else {
             // Otherwise draw lines immediately (animation disabled or already completed)
             this.#drawLinesWithProgress(1);
             // Draw tooltip overlay (after lines, only when not animating)
@@ -857,12 +883,24 @@ class BasicGraph {
     }
 
     /**
+     * Cancels the pending entry-animation frame, if one is scheduled. Any
+     * callback belonging to the cancelled run is invalidated via its
+     * generation token, so it can never redraw the Line instances that have
+     * since been replaced.
+     */
+    #cancelAnimation() {
+        this.animationGeneration++;
+
+        if (this.animationFrameId !== null) {
+            cancelAnimationFrame(this.animationFrameId);
+            this.animationFrameId = null;
+        }
+    }
+
+    /**
      * Runs the animation loop for drawing lines.
      */
     #runAnimation() {
-        // Mark animation as in progress
-        this.isAnimating = true;
-
         // @@Todo: move this kind of prop type resolution out of here, i.e. we should work with different types
         // so we don't have to adjust and check for defaults here.
         const { duration, easing } = {
@@ -872,7 +910,17 @@ class BasicGraph {
         };
         const startTime = performance.now();
 
+        // This run owns the current generation; a draw()/removeLineByLabel()/
+        // destroy() during the run bumps the generation and invalidates it.
+        const animationGeneration = ++this.animationGeneration;
+
         const animate = (currentTime: number) => {
+            // A newer draw cycle superseded this callback; leave the canvas to
+            // the current run instead of painting its stale Line instances.
+            if (animationGeneration !== this.animationGeneration) {
+                return;
+            }
+
             const elapsed = currentTime - startTime;
             const rawProgress = Math.min(elapsed / duration, 1);
             const progress = easing(rawProgress);
@@ -884,15 +932,15 @@ class BasicGraph {
             this.#drawDebugOverlay();
 
             if (rawProgress < 1) {
-                requestAnimationFrame(animate);
+                this.animationFrameId = requestAnimationFrame(animate);
             } else {
                 // Animation completed, mark it so subsequent draw() calls don't re-animate
-                this.isAnimating = false;
+                this.animationFrameId = null;
                 this.animationCompleted = true;
             }
         };
 
-        requestAnimationFrame(animate);
+        this.animationFrameId = requestAnimationFrame(animate);
     }
 
     /**
@@ -941,9 +989,12 @@ class BasicGraph {
      * Cleanup resources used by the graph.
      *
      * Call this method when the graph is no longer needed to remove event listeners
-     * and free up resources.
+     * and free up resources. In addition to destroying the tooltip, any pending
+     * entry-animation frame is cancelled and its callbacks invalidated so that
+     * nothing touches the canvas or the Line instances after destruction.
      */
     destroy() {
+        this.#cancelAnimation();
         this.tooltipManager?.destroy();
     }
 }

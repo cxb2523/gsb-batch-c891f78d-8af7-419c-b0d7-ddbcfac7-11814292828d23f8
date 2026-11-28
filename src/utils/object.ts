@@ -16,6 +16,12 @@ function deepClone<T>(obj: T): T {
     if (obj === null || typeof obj !== "object") {
         return obj;
     }
+    // Functions are objects at runtime, but cloning one (iterating its
+    // properties) would turn it into an empty plain object. Hand it back
+    // untouched so callable option values such as easing functions survive.
+    if (typeof obj === "function") {
+        return obj;
+    }
     if (Array.isArray(obj)) {
         return obj.map((item) => deepClone(item)) as T;
     }
@@ -47,7 +53,11 @@ export function merge<T extends object>(target: T, source: T): T {
         if (
             sourceValue instanceof Object &&
             targetValue instanceof Object &&
-            !Array.isArray(sourceValue)
+            !Array.isArray(sourceValue) &&
+            // Functions are objects at runtime, but must never be recursively
+            // merged: iterating their (usually empty) keys would silently drop
+            // the source function in favour of the target one.
+            typeof sourceValue !== "function"
         ) {
             // @ts-expect-error - We know that the key exists
             result[key] = merge(targetValue, sourceValue);
