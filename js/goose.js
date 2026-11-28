@@ -8,7 +8,7 @@
 // 并且把模型挂在 `chicken` 上：main.js 里那些 npc.chicken.* 的老路径（射线点选、羽毛颜色、
 // 名牌远处淡出、手机上放大点击球）不用改就能用。
 import * as THREE from 'three';
-import { sample, push } from './interp.js';
+import { sample, push, makeBuf, resetBuf } from './interp.js';
 
 // 与 server/farm_server.py 的 GOOSE_* 必须一致（tools/ci.sh 第 2 步会点名核对）——
 // 客户端只在"详情卡片给玩家看的说明文字"里用它们，判定全在服务端。
@@ -326,7 +326,7 @@ export class Goose {
     this.st = 0;
     this.yaw = Math.random() * 6.28;
     this.remote = true;                   // 只有服务端权威这一种形态（与鸡一致）
-    this.buf = [];                        // 快照缓冲（110ms 延迟插值）
+    this.buf = makeBuf();                 // 快照缓冲（110ms 延迟插值，带采样状态）
     this._ko = false;
     this.pos = new THREE.Vector3();
     this.info = { kind: 'goose', title: GOOSE.name, code: '', online: true };
@@ -345,7 +345,8 @@ export class Goose {
 
   setRemote(on) {
     this.remote = !!on;
-    this.buf.length = 0;
+    // ⚠ 连采样状态（_last）一起清：只清 length 会让重连后的新鹅沿用旧位置
+    resetBuf(this.buf);
     this._ko = false;
   }
 

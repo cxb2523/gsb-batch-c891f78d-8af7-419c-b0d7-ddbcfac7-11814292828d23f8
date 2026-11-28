@@ -302,7 +302,9 @@ main_js = (ROOT / 'js' / 'main.js').read_text(encoding='utf-8')
 css = (ROOT / 'style.css').read_text(encoding='utf-8')
 npc_js = (ROOT / 'js' / 'npc.js').read_text(encoding='utf-8')
 check('远程玩家 airborne 用“离地高度”，不是世界 Y',
-      'y - groundHeight(x, z) > 0.05' in main_js)
+      # 采样变量现在来自共享的 sample()（s），不再叫 y/x/z —— 但语义必须仍是「离地高度」
+      ('s.y - groundHeight(s.x, s.z) > 0.05' in main_js)
+      or ('y - groundHeight(x, z) > 0.05' in main_js))
 check('hudHit 覆盖整个 HUD（touch 不再穿透到 canvas）',
       "'#hud, #errbar, #plist'" in main_js and '#topbar,#me,#hint,#feed,#banner{pointer-events:auto}' in css)
 check('removeRemote 会 dispose 远程玩家资源',

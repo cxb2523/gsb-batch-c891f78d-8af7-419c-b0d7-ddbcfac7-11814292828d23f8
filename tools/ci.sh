@@ -73,6 +73,15 @@ process.exit(bad);
 " 2>&1)
 if [ -z "$JSERR" ]; then ok "js/*.js 全部可解析"; else bad "JS 解析：$JSERR"; fi
 
+# 共享快照插值（js/interp.js）：单帧不瞬移 / 断流保持位置并判失联 / 换 id 后从干净缓冲起步。
+# 远程玩家与探针鸡共用这一套采样，回归住它就守住了联机画面的三类破绽（纯 Node，不需要浏览器）。
+INTERP="$(node tools/test_interp.mjs 2>&1)"; INTERP_RC=$?
+if [ "$INTERP_RC" = 0 ]; then
+  ok "js/interp.js 共享插值回归通过（$(printf '%s\n' "$INTERP" | tail -1)）"
+else
+  bad "js/interp.js 共享插值回归失败：$(printf '%s\n' "$INTERP" | grep -E '^FAIL|Error' | head -4 | tr '\n' ' ')"
+fi
+
 # 联机层连接状态：connect()/stop() 与迟到回调的竞态（2026-11-04 复审；纯 Node，不需要浏览器）
 NETTEST="$(node tools/test_net.mjs 2>&1)"; NETRC=$?
 if [ "$NETRC" = 0 ]; then

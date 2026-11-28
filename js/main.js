@@ -11,6 +11,7 @@ import { Net } from './net.js';
 import { Feathers, Dust } from './feathers.js';
 import { Sfx } from './sfx.js';
 import { decorate } from './models.js';
+import { sample, push, makeBuf, resetBuf, isStale, REMOTE_DELAY, STALE_MS } from './interp.js';
 import * as CFG from './config.js';
 
 const $ = (id) => document.getElementById(id);
@@ -516,7 +517,8 @@ hud.onSelect = (id) => {
 };
 
 // ---------- 联机（客户端只有这一种形态：连不上就清场，后台每 15 秒重试）----------
-const REMOTE_DELAY = 110;        // 别人的鸡渲染在 110ms 之前，用两帧快照插值，动作才顺
+// 渲染延迟只由 js/interp.js 的 REMOTE_DELAY 定义（这里不再有第二份）：
+// 远程玩家和探针鸡/网站鸡走同一套 sample()，位置才不会两边不一致。
 // 联机时别人的羽色：优先用他自己上报的（1-5，见 hi 消息），没有就按 id 派生一套（同一人稳定）
 const remoteColorIdx = (info) => {
   let n = info?.color ? Number(info.color) - 1 : Math.abs(Number(info?.id) || 0);
@@ -529,7 +531,7 @@ function ensureRemote(info) {
   if (!r) {
     const chicken = new Chicken({ colorIdx: remoteColorIdx(info), kind: 'player' });
     scene.add(chicken.group);
-    r = { id: info.id, chicken, buf: [], name: info.name, hp: 100, ko: false, _ko: false, _key: '', color: info.color, cc: info.cc || '' };
+    r = { id: info.id, chicken, buf: makeBuf(), name: info.name, hp: 100, ko: false, _ko: false, _key: '', color: info.color, cc: info.cc || '' };
     remotes.set(info.id, r);
     hud.feed(`🐣 ${info.name} 进场了`);
   }
@@ -554,7 +556,12 @@ function removeRemote(id) {
   hud.feed(`👋 ${r.name} 走了`);
   // 只 scene.remove 会漏掉名牌 canvas 贴图、材质和每只鸡自己的几何体：
   // 访客反复进出时显存会一路涨（2026-11-04 复审）。
+  // Chicken.dispose() 会遍历整棵模型树，逐块释放自建几何体 + 每个材质的贴图/材质本身
+  // （名牌的 CanvasTexture 就在 sprite.material.map 上），共享几何体（GEO）则保留不释放。
   r.chicken.dispose(scene);
+  // 缓冲连同采样状态（_last）一起丢弃：同一玩家断线重连后 id 变了，
+  // 新 id 必须从干净缓冲起步，不能沿用旧位置。
+  resetBuf(r.buf);
   remotes.delete(id);
 }
 
@@ -670,7 +677,6 @@ net.on('snapshot', (m) => {
       const [nid, nx, nz, ny, nyaw, nhp, nst, nscale] = e;
       const npc = npcs.get(nid) || makeNpcFor(nid);   // 鸡只由服务端名单创建（原站同款）
       if (!npc) continue;                             // 本地数据里还没这只鸡，下一拍再建
-      npc._seenAt = performance.now();
       npc.pushBuf(nx, nz, ny, nyaw, nhp, nst, nscale);
     }
   }
@@ -691,8 +697,9 @@ net.on('snapshot', (m) => {
     }
     const r = remotes.get(id);
     if (!r) continue;
-    r.buf.push({ t: performance.now(), x, z, y, yaw, hp, ko });
-    while (r.buf.length > 8) r.buf.shift();
+    // 和其他实体一样走共享的 push：同一套裁剪长度 + 刷新失联计时。
+    // 倒地标志折进 ST_DEAD(1) 位，sample() 会立刻生效（不插值）。
+    push(r.buf, x, z, y, yaw, hp, ko ? 1 : 0, 1);
     r.hp = hp; r.ko = !!ko;
     const key = `${r.name}|${Math.round(hp)}|${r.cc || ''}`;
     if (key !== r._key) {
@@ -824,7 +831,7 @@ function makeNpcFor(id) {
   if (npc.sync) npc.sync(Date.now() / 1000);
   npc.addTo(scene);
   if (isTouch) npc.chicken.hit.scale.setScalar(1.55);   // 手机上放大可点区域
-  npc._seenAt = performance.now();
+  // 失联计时由 npc.buf 自己带（makeBuf 已设宽限期；之后每收到一帧 push 刷新），不再另存时间戳
   npcs.set(id, npc);
   return npc;
 }
@@ -991,8 +998,13 @@ function tick(now) {
         dust.puff(_tmpV.set(npc.pos.x, npc.pos.y + 0.05, npc.pos.z), 2, 0.6);
       }
     }
-    // 服务端连续 3 秒不再下发这只鸡 → 它已经不在名单里了，收掉模型
-    if (npc._seenAt && performance.now() - npc._seenAt > 3000) { npc.dispose(scene); npcs.delete(npc.id); }
+    // 服务端连续 3 秒不再下发这只鸡 → 它已经不在名单里了，收掉模型与缓冲
+    // （阈值只有 interp.js 一处定义；判定也走共享的 isStale，和远程玩家一致）
+    if (isStale(npc.buf)) {
+      npc.dispose(scene);
+      resetBuf(npc.buf);
+      npcs.delete(npc.id);
+    }
   }
 
   // ---- 实体间软分离：玩家 / 鸡 / 其他玩家不许叠在一起 ----
@@ -1060,25 +1072,22 @@ function tick(now) {
     });
   }
   const rNow = performance.now();
-  for (const r of remotes.values()) {
-    const buf = r.buf;
-    if (!buf.length) continue;
-    const target = rNow - REMOTE_DELAY;
-    let a = buf[0], b = buf[buf.length - 1];
-    for (let i = 0; i < buf.length - 1; i++) {
-      if (buf[i].t <= target && buf[i + 1].t >= target) { a = buf[i]; b = buf[i + 1]; break; }
-    }
-    const span = Math.max(1, b.t - a.t);
-    const k = Math.max(0, Math.min(1, (target - a.t) / span));
-    const x = a.x + (b.x - a.x) * k, z = a.z + (b.z - a.z) * k, y = a.y + (b.y - a.y) * k;
-    const dyaw = ((b.yaw - a.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-    r.chicken.group.position.set(x, y, z);
-    r.chicken.group.rotation.y = a.yaw + dyaw * k;
+  for (const [rid, r] of remotes) {
+    // 断流超过阈值（服务端不再下发这个玩家）：收掉模型与缓冲 —— roster 之外的兜底，
+    // 避免旧模型留在场上、旧缓冲在重进时被复用。
+    if (isStale(r.buf, rNow)) { removeRemote(rid); continue; }
+    // 与探针鸡/网站鸡共用 sample()：缓冲不足两帧时保持上一帧渲染位置（不瞬移），
+    // 目标落在区间外（还没攒够 / 断流）同样保持，等数据接上后自然继续。
+    const s = sample(r.buf, rNow);
+    if (!s) continue;
+    r.chicken.group.position.set(s.x, s.y, s.z);
+    r.chicken.group.rotation.y = s.yaw;
     // ⚠ 第 4 个参数是「离地高度」，不是世界 Y：以前传 y > 0.02，站在小山坡上
     //   （地面本身就有 0~2.4m）的远程玩家会永远缩腿扑腾，看起来一直在飞。
-    const airborne = y - groundHeight(x, z) > 0.05;
-    r.chicken.update(dt, Math.hypot(b.x - a.x, b.z - a.z) > 0.02, false, airborne);
-    if (r.ko !== r._ko) { r._ko = r.ko; if (r.ko) r.chicken.ko(); else r.chicken.revive(); }
+    const airborne = s.y - groundHeight(s.x, s.z) > 0.05;
+    r.chicken.update(dt, s.speed > 0.05, false, airborne);
+    const ko = !!(s.st & 1);
+    if (ko !== r._ko) { r._ko = ko; if (ko) r.chicken.ko(); else r.chicken.revive(); }
   }
 
   // ---- 玩家名牌血量节流 ----
@@ -1174,6 +1183,9 @@ if (DEBUG) {
     feathers, dust, sfx, groundHeight, evLog,
     net, remotes, myName, tapSelect, pickChicken, pickByScreen, input: move, key: keys,
     boardRows,
+    // 插值采样（?debug 自测用）：直接 push/sample 造本地快照序列，验证单帧/断流/重连
+    interp: { sample, push, makeBuf, resetBuf, isStale, REMOTE_DELAY, STALE_MS },
+    removeRemote,
     get peckCd() { return peckCd; },
     get fps() { return dbgFps; },
     get camDist() { return camDist; },

@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { Chicken } from './chicken.js';
 import { resolveCollision, BOUNDS, groundHeight } from './world.js';
-import { sample, push } from './interp.js';
+import { sample, push, makeBuf, resetBuf } from './interp.js';
 import { CONF, fmtRate, fmtPct, fmtUptime, shortCpu, seenAgo } from './data.js';
 import { PROBES } from './config.js';
 
@@ -24,7 +24,7 @@ export class Npc {
     this.state = 'walk';            // walk | idle | chase
     this.stateT = 0;
     this.remote = false;            // 联机时：位置/血量由服务端快照驱动（本端不跑 AI、不结算伤害）
-    this.buf = [];                  // 远端模式的快照缓冲
+    this.buf = makeBuf();           // 远端模式的快照缓冲（带采样状态，见 interp.js）
     this.st = 0;                    // 状态位（闲时动作/奔跑）
     this.idle = '';                 // 闲时动作：peck(啄地) / flap(振翅) / preen(理毛)
     this.idleT = 0;
@@ -184,7 +184,8 @@ export class Npc {
   /** 标记为服务端权威（现在只有这一种：本地不再跑 AI） */
   setRemote(on) {
     this.remote = !!on;
-    this.buf.length = 0;
+    // ⚠ 必须连采样状态（_last）一起清：只清 length 会让重连后的新鸡沿用旧位置
+    resetBuf(this.buf);
     this._ko = false;
   }
 

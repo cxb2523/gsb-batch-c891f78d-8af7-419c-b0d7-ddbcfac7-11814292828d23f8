@@ -7,7 +7,7 @@
 // 对外接口与 Goose/Npc 一致（pos / st / update / pushBuf / setRemote / dispose / addTo），
 // 模型挂在 `chicken` 上：main.js 里 npc.chicken.* 的老路径（射线点选、名牌淡出、手机点击球）直接可用。
 import * as THREE from 'three';
-import { sample, push } from './interp.js';
+import { sample, push, makeBuf, resetBuf } from './interp.js';
 import { importModel } from './model-base.js';
 
 // 与 server/farm_server.py 的 DOG_* 必须一致（tools/ci.sh 第 2 步会点名核对）
@@ -260,7 +260,7 @@ export class Dog {
     this.st = 0;
     this.yaw = 0;
     this.remote = true;
-    this.buf = [];
+    this.buf = makeBuf();
     this.pos = new THREE.Vector3();
     this.info = { kind: 'dog', title: DOG.name, code: '', online: true };
 
@@ -273,7 +273,8 @@ export class Dog {
   addTo(scene) { scene.add(this.chicken.group); return this; }
   get group() { return this.chicken.group; }
   sync() { this.chicken.setInfo(this.info); }
-  setRemote(on) { this.remote = !!on; this.buf.length = 0; }
+  // ⚠ 连采样状态（_last）一起清：只清 length 会让重连后的新狗沿用旧位置
+  setRemote(on) { this.remote = !!on; resetBuf(this.buf); }
   pushBuf(x, z, y, yaw, hp, st, scale) { push(this.buf, x, z, y, yaw, hp, st, scale); }
   update(dt) { this.updateRemote(dt); }
 
