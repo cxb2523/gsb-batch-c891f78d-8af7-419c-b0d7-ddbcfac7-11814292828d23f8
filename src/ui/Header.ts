@@ -399,6 +399,9 @@ export class Header {
         NotificationManager.info(`Layer "${active.name}" is locked.`);
         return;
       }
+      // Fold any floating selection back into its owner before wiping the layer,
+      // so its pixels are included in this snapshot rather than orphaned.
+      this.engine.flushTransientToolState();
       active.clear();
       this.engine.render();
       this.engine.commitHistory();

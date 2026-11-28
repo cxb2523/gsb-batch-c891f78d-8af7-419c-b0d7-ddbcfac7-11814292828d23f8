@@ -194,7 +194,7 @@ agy-paint-studio/
 │   └── services/
 │       └── gemini.mjs                 # Vertex AI image refinement service
 ├── src/                               # TypeScript canvas engine, PSD parser, and UI components
-└── tests/                             # Node test runner suites (flood fill, eraser, PSD, Gemini, endpoints)
+└── tests/                             # Node test runner suites (flood fill, eraser, selection tool, PSD, Gemini, endpoints)
 ```
 
 ### Sidecar API routes

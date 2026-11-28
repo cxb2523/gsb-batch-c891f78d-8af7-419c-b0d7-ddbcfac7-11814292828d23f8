@@ -224,6 +224,7 @@ export class CanvasEngine {
   }
 
   public initDefaultDocument(): void {
+    this.activeTool?.onDocumentReplaced?.(this);
     this.layers = [];
     const bgLayer = new Layer(this.width, this.height, 'Background');
     bgLayer.fill('#FFFFFF');
@@ -247,6 +248,7 @@ export class CanvasEngine {
       throw new Error('Document state requires at least one layer.');
     }
 
+    this.activeTool?.onDocumentReplaced?.(this);
     this.width = width;
     this.height = height;
     this.layers = newLayers;
@@ -265,6 +267,15 @@ export class CanvasEngine {
       return this.layers[this.activeLayerIndex];
     }
     return null;
+  }
+
+  /**
+   * Ask the active tool to fold pending floating content into the layer stack
+   * in place. Called before layer mutations and history snapshots so a single
+   * operation never records duplicated or orphaned pixels.
+   */
+  public flushTransientToolState(): void {
+    this.activeTool?.flushTransientState?.(this);
   }
 
   public setActiveLayerIndex(index: number): void {
@@ -300,6 +311,7 @@ export class CanvasEngine {
     }
 
     if (this.activeTool && this.activeTool !== resolvedTool) {
+      // Switching away commits (or cleanly drops) any transient tool state exactly once.
       this.activeTool.deactivate(this);
     }
     this.activeTool = resolvedTool;
@@ -312,9 +324,12 @@ export class CanvasEngine {
   public addLayer(name?: string): Layer {
     const layerName = name || `Layer ${this.layers.length + 1}`;
     const newLayer = new Layer(this.width, this.height, layerName);
+    // Fold floating pixels first so they are not lost when the active index shifts.
+    this.flushTransientToolState();
     this.layers.splice(this.activeLayerIndex + 1, 0, newLayer);
     this.activeLayerIndex = this.activeLayerIndex + 1;
 
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.commitHistory();
     return newLayer;
@@ -330,6 +345,8 @@ export class CanvasEngine {
     this.layers.splice(index, 1);
     this.activeLayerIndex = Math.max(0, Math.min(this.activeLayerIndex, this.layers.length - 1));
 
+    // Detached tools drop transient state whose owning layer just disappeared.
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.commitHistory();
   }
@@ -338,10 +355,13 @@ export class CanvasEngine {
     const target = this.layers[index];
     if (!target) return;
 
+    // Fold floating pixels into their owner first so the clone copies complete content.
+    this.flushTransientToolState();
     const copy = target.clone();
     this.layers.splice(index + 1, 0, copy);
     this.activeLayerIndex = index + 1;
 
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.commitHistory();
   }
@@ -354,12 +374,15 @@ export class CanvasEngine {
     this.layers.splice(toIndex, 0, removed);
     this.activeLayerIndex = toIndex;
 
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.commitHistory();
   }
 
   public mergeDown(index = this.activeLayerIndex): void {
     if (index <= 0 || index >= this.layers.length) return;
+    // Fold floating pixels into their owner before consuming the layer canvas.
+    this.flushTransientToolState();
     const upper = this.layers[index];
     const lower = this.layers[index - 1];
 
@@ -373,11 +396,14 @@ export class CanvasEngine {
     this.layers.splice(index, 1);
     this.activeLayerIndex = index - 1;
 
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.commitHistory();
   }
 
   public flatten(): void {
+    // Fold floating pixels into their owner before computing the composite.
+    this.flushTransientToolState();
     const comp = this.getCompositeCanvas();
     const flatLayer = new Layer(this.width, this.height, 'Background');
     flatLayer.ctx.drawImage(comp, 0, 0);
@@ -386,6 +412,7 @@ export class CanvasEngine {
     this.layers = [flatLayer];
     this.activeLayerIndex = 0;
 
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.commitHistory();
   }
@@ -397,6 +424,8 @@ export class CanvasEngine {
     this.width = Math.round(newWidth);
     this.height = Math.round(newHeight);
 
+    // Fold floating pixels into their owner before resizing layer canvases under them.
+    this.flushTransientToolState();
     for (const layer of this.layers) {
       layer.resize(this.width, this.height, true);
     }
@@ -485,6 +514,9 @@ export class CanvasEngine {
   }
 
   public commitHistory(): void {
+    // Fold any pending floating selection into its owner layer first, so the snapshot
+    // captures the pixels exactly once and never a hole with missing history.
+    this.flushTransientToolState();
     this.getActiveLayer()?.markDirty();
     this.history.pushState(this.layers, this.activeLayerIndex);
     this.notifyHistoryChange();
@@ -492,6 +524,13 @@ export class CanvasEngine {
   }
 
   public undo(): void {
+    if (!this.history.canUndo()) return;
+    // A transient operation (floating selection) consumes the undo: cancel it and
+    // restore the pre-lift pixels without moving through history.
+    if (this.activeTool?.prepareForHistoryRestore?.(this, 'undo')) {
+      this.render();
+      return;
+    }
     const state = this.history.undo();
     if (state) {
       this.restoreHistoryState(state);
@@ -499,6 +538,12 @@ export class CanvasEngine {
   }
 
   public redo(): void {
+    if (!this.history.canRedo()) return;
+    // Floating content represents an uncommitted edit; redo cannot skip past it.
+    if (this.activeTool?.prepareForHistoryRestore?.(this, 'redo')) {
+      this.render();
+      return;
+    }
     const state = this.history.redo();
     if (state) {
       this.restoreHistoryState(state);
@@ -535,6 +580,8 @@ export class CanvasEngine {
     });
 
     this.updateCanvasSizes();
+    // Snapshots rebuild Layer instances with fresh canvases; drop stale tool references.
+    this.activeTool?.onLayersChanged?.(this);
     this.render();
     this.notifyLayerChange();
     this.notifyHistoryChange();

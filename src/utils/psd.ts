@@ -309,6 +309,9 @@ export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumen
   }
 
   if (engine) {
+    // The document is being wholly replaced: drop any tool state (e.g. a floating
+    // selection) that still references layers from the previous document.
+    engine.activeTool?.onDocumentReplaced?.(engine);
     engine.width = psd.width;
     engine.height = psd.height;
     if (engine.displayCanvas) {

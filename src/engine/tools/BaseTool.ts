@@ -80,4 +80,26 @@ export abstract class BaseTool {
 
   // Cancel or cleanup when switching tools
   public deactivate(_engine: CanvasEngine): void {}
+
+  // Called after the layer stack changes (add/delete/move/merge/flatten) so tools can
+  // invalidate any transient state that references layers no longer in the document.
+  public onLayersChanged(_engine: CanvasEngine): void {}
+
+  // Called when the whole document is replaced (new/open/reset). Any transient state
+  // tied to the previous document must be released here.
+  public onDocumentReplaced(_engine: CanvasEngine): void {}
+
+  // Called immediately before undo/redo would restore a history snapshot. Return
+  // true when the tool consumed the request itself (e.g. by cancelling a floating
+  // selection), in which case the engine must not move through history.
+  public prepareForHistoryRestore(
+    _engine: CanvasEngine,
+    _direction: 'undo' | 'redo'
+  ): boolean {
+    return false;
+  }
+
+  // Fold any transient state (e.g. a floating selection) into the layer stack before
+  // an unrelated operation snapshots history. Must not push history itself.
+  public flushTransientState(_engine: CanvasEngine): void {}
 }
