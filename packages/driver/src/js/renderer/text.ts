@@ -293,6 +293,8 @@ export class GlyphAtlas {
   setBackend(backend: RenderBackend | undefined) {
     if (backend === this.backend) return;
     if (this.backend) {
+      // Finish in-flight batches so queued glyph quads never sample a destroyed layer.
+      this.backend.flush();
       if (this.atlasTexture) this.backend.destroyGlyphAtlasTexture(this.atlasTexture);
     }
     this.backend = backend;

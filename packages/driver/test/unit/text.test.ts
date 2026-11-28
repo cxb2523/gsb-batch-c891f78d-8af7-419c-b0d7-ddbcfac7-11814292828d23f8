@@ -1,6 +1,6 @@
 import { assertEquals, assertInstanceOf, assertRejects } from "@std/assert";
 import { environmentErrorCategory } from "../../src/js/error.ts";
-import type { RenderBackend } from "../../src/js/renderer/backend.ts";
+import type { GlyphAtlasTexture, RenderBackend } from "../../src/js/renderer/backend.ts";
 import { GlyphAtlas, loadFont, TextMetrics } from "../../src/js/renderer/text.ts";
 
 Deno.test("cursor indices use 1-based UTF-8 offsets at text boundaries", () => {
@@ -285,6 +285,181 @@ Deno.test("glyph rasterization preserves the line box bottom baseline", () => {
     assertEquals(fillPosition, [1, 10]);
     assertEquals(coords, [4, 13, 7, 13, 7, 16, 4, 16]);
     assertEquals(uploaded, new Uint8Array([0, 0, 0, 0, 255, 0, 0, 0, 0]));
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreenCanvas;
+  }
+});
+
+function mockGlyphOffscreenCanvas() {
+  const originalOffscreenCanvas = globalThis.OffscreenCanvas;
+  globalThis.OffscreenCanvas = class {
+    width: number;
+    height: number;
+
+    constructor(width: number, height: number) {
+      this.width = width;
+      this.height = height;
+    }
+
+    getContext() {
+      return {
+        font: "",
+        fillStyle: "",
+        textBaseline: "",
+        fillText: () => {},
+        getImageData: () => {
+          const data = new Uint8ClampedArray(this.width * this.height * 4);
+          data[3] = 255;
+          return { data };
+        },
+      };
+    }
+  } as unknown as typeof OffscreenCanvas;
+  return originalOffscreenCanvas;
+}
+
+function singleGlyphTextMetrics(): TextMetrics {
+  return {
+    measureGlyph: () => ({
+      width: 1,
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: 1,
+      actualBoundingBoxAscent: 1,
+      actualBoundingBoxDescent: 0,
+    }),
+  } as unknown as TextMetrics;
+}
+
+type GlyphBackendSpies = {
+  backend: RenderBackend;
+  events: string[];
+  createdTextures: GlyphAtlasTexture[];
+  destroyedTextures: GlyphAtlasTexture[];
+  uploadedLayers: number[];
+  drawLayers: number[];
+};
+
+function recordingGlyphBackend(): GlyphBackendSpies {
+  const events: string[] = [];
+  const createdTextures: GlyphAtlasTexture[] = [];
+  const destroyedTextures: GlyphAtlasTexture[] = [];
+  const uploadedLayers: number[] = [];
+  const drawLayers: number[] = [];
+  const backend = {
+    createGlyphAtlasTexture: (id: string, width: number, height: number, layers: number) => {
+      events.push("create");
+      const texture = { id, width, height, layers, layer: 0 };
+      createdTextures.push(texture);
+      return texture;
+    },
+    uploadGlyph: (texture: GlyphAtlasTexture) => {
+      events.push("upload");
+      uploadedLayers.push(texture.layer);
+    },
+    drawQuad: (...args: unknown[]) => {
+      events.push("draw");
+      drawLayers.push(args[18] as number);
+    },
+    flush: () => events.push("flush"),
+    destroyGlyphAtlasTexture: (texture: GlyphAtlasTexture) => {
+      events.push("destroy");
+      destroyedTextures.push(texture);
+    },
+  } as unknown as RenderBackend;
+  return { backend, events, createdTextures, destroyedTextures, uploadedLayers, drawLayers };
+}
+
+Deno.test("evicted glyphs are re-rasterized and re-uploaded once the page fills again", () => {
+  const originalOffscreenCanvas = mockGlyphOffscreenCanvas();
+  const spies = recordingGlyphBackend();
+  const textMetrics = singleGlyphTextMetrics();
+
+  try {
+    // A 3x3 atlas page only fits one padded glyph; the second scalar evicts it.
+    const atlas = new GlyphAtlas(textMetrics, { atlasSize: 3, maxPages: 1 });
+    atlas.setBackend(spies.backend);
+
+    atlas.draw(12, 0, "ab", 0, 0, 0xffffffff);
+    assertEquals(spies.events, ["create", "upload", "draw", "flush", "upload", "draw"]);
+    assertEquals(spies.createdTextures.length, 1);
+    assertEquals(atlas.getStats().evictions, 1);
+    assertEquals(atlas.getStats().pages, 1);
+    // The replacement page reuses the same layer, so page index and layer stay aligned.
+    assertEquals(spies.uploadedLayers, [0, 0]);
+    assertEquals(spies.drawLayers, [0, 0]);
+
+    // Redrawing the evicted first scalar must miss the cache and rasterize/upload it again.
+    atlas.resetFrameStats();
+    atlas.draw(12, 0, "a", 0, 0, 0xffffffff);
+    assertEquals(atlas.getStats().misses, 1);
+    assertEquals(atlas.getStats().hits, 0);
+    assertEquals(atlas.getStats().evictions, 1);
+    assertEquals(spies.events.slice(-2), ["upload", "draw"]);
+    assertEquals(spies.createdTextures.length, 1);
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreenCanvas;
+  }
+});
+
+Deno.test("setBackend destroys the old atlas texture and lazily creates the new one", () => {
+  const originalOffscreenCanvas = mockGlyphOffscreenCanvas();
+  const oldSpies = recordingGlyphBackend();
+  const newSpies = recordingGlyphBackend();
+  const textMetrics = singleGlyphTextMetrics();
+
+  try {
+    const atlas = new GlyphAtlas(textMetrics, { atlasSize: 3, maxPages: 2 });
+    atlas.setBackend(oldSpies.backend);
+
+    // The texture is not created at setBackend time, only on the first glyph upload.
+    assertEquals(oldSpies.createdTextures.length, 0);
+    atlas.draw(12, 0, "a", 0, 0, 0xffffffff);
+    assertEquals(oldSpies.createdTextures.length, 1);
+    const oldTexture = oldSpies.createdTextures[0];
+
+    // Switching backends flushes queued batches before destroying the old texture,
+    // and the new backend owns no atlas texture until its first draw.
+    atlas.setBackend(newSpies.backend);
+    assertEquals(oldSpies.events.slice(-2), ["flush", "destroy"]);
+    assertEquals(oldSpies.destroyedTextures, [oldTexture]);
+    assertEquals(newSpies.createdTextures.length, 0);
+    assertEquals(atlas.getStats().pages, 0);
+
+    // Glyph caches were cleared, so the first draw on the new backend misses and uploads.
+    atlas.resetFrameStats();
+    atlas.draw(12, 0, "a", 0, 0, 0xffffffff);
+    assertEquals(newSpies.createdTextures.length, 1);
+    assertEquals(newSpies.destroyedTextures, []);
+    assertEquals(atlas.getStats().misses, 1);
+    assertEquals(newSpies.uploadedLayers, [0]);
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreenCanvas;
+  }
+});
+
+Deno.test("drawing without a backend is a safe no-op", () => {
+  const originalOffscreenCanvas = mockGlyphOffscreenCanvas();
+  const spies = recordingGlyphBackend();
+  const textMetrics = singleGlyphTextMetrics();
+
+  try {
+    const atlas = new GlyphAtlas(textMetrics, { atlasSize: 3, maxPages: 1 });
+
+    // No backend configured yet: drawing must be skipped rather than throw.
+    const before = atlas.getStats();
+    atlas.draw(12, 0, "abc", 0, 0, 0xffffffff);
+    assertEquals(atlas.getStats(), before);
+
+    // Switching from a configured backend to undefined flushes and tears the texture down.
+    atlas.setBackend(spies.backend);
+    atlas.draw(12, 0, "a", 0, 0, 0xffffffff);
+    atlas.setBackend(undefined);
+    assertEquals(spies.events.slice(-2), ["flush", "destroy"]);
+    assertEquals(atlas.getStats().pages, 0);
+
+    const afterTeardown = atlas.getStats();
+    atlas.draw(12, 0, "abc", 0, 0, 0xffffffff);
+    assertEquals(atlas.getStats(), afterTeardown);
   } finally {
     globalThis.OffscreenCanvas = originalOffscreenCanvas;
   }
