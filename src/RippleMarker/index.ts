@@ -1,4 +1,5 @@
 import * as Cesium from 'cesium';
+import { registerSharedClick } from './clickDispatcher';
 
 // 创建自定义标签 Canvas
 function createLabelCanvas(label: NonNullable<RippleMarkerOptions['label']>): HTMLCanvasElement {
@@ -415,65 +416,31 @@ export function RippleMarker(
         entities.push(labelEntity);
     }
 
-    // 创建点击事件处理器 - 使用全局事件处理器支持多个 marker
-    let clickHandler: (() => void) | null = null;
+    // 创建点击事件处理器 - 同一 Viewer 上的多个 marker 共享一次全局分发
+    // unregisterClick 为该 marker 独立的注销函数，重复调用幂等
+    let unregisterClick: (() => void) | null = null;
     if (onClick) {
-        // 初始化全局事件处理器（如果还没有的话）
-        if (!(viewer as any)._rippleMarkerGlobalHandler) {
-            (viewer as any)._rippleMarkerGlobalHandler = (event: any) => {
-                const pickedObject = viewer.scene.pick(event.position);
+        const entityIds = entities
+            .map((entity) => entity.id)
+            .filter((entityId): entityId is string => typeof entityId === 'string');
 
-                if (pickedObject && pickedObject.id) {
-                    const pickedEntity = pickedObject.id;
-                    const pickedId = pickedEntity.id;
-
-                    // 查找所有注册的 marker
-                    const markers = (viewer as any)._rippleMarkers || [];
-                    for (const marker of markers) {
-                        const isCurrentMarker = marker.entities.some((entity: any) => entity.id === pickedId);
-                        if (isCurrentMarker && marker.onClick) {
-                            marker.onClick(marker.data, { lon: marker.lon, lat: marker.lat });
-                            break; // 只触发第一个匹配的 marker
-                        }
-                    }
-                }
-            };
-
-            // 添加全局点击事件监听器
-            viewer.screenSpaceEventHandler.setInputAction(
-                (viewer as any)._rippleMarkerGlobalHandler,
-                Cesium.ScreenSpaceEventType.LEFT_CLICK
-            );
-        }
-
-        // 将当前 marker 注册到全局列表
-        if (!(viewer as any)._rippleMarkers) {
-            (viewer as any)._rippleMarkers = [];
-        }
-
-        const markerInfo = {
+        unregisterClick = registerSharedClick(viewer as any, Cesium.ScreenSpaceEventType.LEFT_CLICK, {
             markerId,
             onClick,
             data,
             lon,
             lat,
-            entities
-        };
-
-        (viewer as any)._rippleMarkers.push(markerInfo);
-
-        // 创建清理函数
-        clickHandler = () => {
-            // 从全局列表中移除当前 marker
-            const markers = (viewer as any)._rippleMarkers || [];
-            const index = markers.findIndex((m: any) => m.markerId === markerId);
-            if (index !== -1) {
-                markers.splice(index, 1);
-            }
-        };
+            entityIds,
+        });
     }
 
     let alive = true;
+    // destroy 后置为 true，保证 remove 幂等且不再响应任何更新
+    let destroyed = false;
+    // 用户手动控制的可见性（show/hide/setVisible），高度响应式更新不得覆盖它
+    let manualVisible = true;
+
+    const startTime = Date.now();
 
     // 动画更新
     const animationHandler = viewer.scene.postRender.addEventListener(() => {
@@ -487,8 +454,6 @@ export function RippleMarker(
             }
         }
     });
-
-    const startTime = Date.now();
 
     // 高度响应式功能
     let heightUpdateInterval: number | null = null;
@@ -610,7 +575,8 @@ export function RippleMarker(
     }
 
     // 更新实体高度响应式效果
-    function updateHeightResponsive() {
+    // @param force 为 true 时忽略高度变化阈值，强制重新应用一次（用于 show 后立即恢复）
+    function updateHeightResponsive(force = false) {
         if (!heightConfig.enabled || !alive) return;
 
         try {
@@ -624,7 +590,7 @@ export function RippleMarker(
             const cameraHeight = viewer.camera.positionCartographic.height;
 
             // 如果高度变化不大，跳过更新
-            if (Math.abs(cameraHeight - lastCameraHeight) < 10) return;
+            if (!force && Math.abs(cameraHeight - lastCameraHeight) < 10) return;
 
             lastCameraHeight = cameraHeight;
             // 更新近地缩放系数
@@ -634,14 +600,18 @@ export function RippleMarker(
             entities.forEach((entity) => {
                 if (!entity) return;
 
+                // 用户手动隐藏时，高度响应式的定时更新不得把实体重新显示出来
+                const pyramidShown = manualVisible && pyramidVisible;
+                const rippleShown = manualVisible && rippleVisible;
+
                 // 圆锥体不参与缩放，只参与显示/隐藏和透明度
                 if (entity.polygon && entity.id && String(entity.id).includes('face')) {
-                    setEntityVisibility(entity, pyramidVisible, pyramidOpacity || 1);
+                    setEntityVisibility(entity, pyramidShown, pyramidOpacity || 1);
                 }
 
                 // 涟漪椭圆
                 if (entity.ellipse && entity.id && String(entity.id).includes('wave')) {
-                    setEntityVisibility(entity, rippleVisible, opacity);
+                    setEntityVisibility(entity, rippleShown, opacity);
                 }
 
                 // 更新标签缩放和透明度（只影响标签，不影响圆锥体）
@@ -674,30 +644,37 @@ export function RippleMarker(
             });
         } catch (error) {
             console.warn('RippleMarker: Failed to update height responsive:', error);
-            // 如果出现严重错误，销毁组件
+            // 如果出现严重错误，销毁组件（remove 幂等，且会停止定时器与 postRender 监听）
             if (error instanceof Error && error.message && error.message.includes('scene')) {
                 console.warn('RippleMarker: Scene error detected, destroying component');
-                // 避免递归调用，直接设置 alive = false 并清理定时器
-                alive = false;
-                if (heightUpdateInterval) {
-                    clearInterval(heightUpdateInterval);
-                    heightUpdateInterval = null;
-                }
+                remove();
             }
         }
     }
 
-    // 启动高度监听
+    // 启动高度监听（使用 globalThis，兼容浏览器与测试环境）
     if (heightConfig.enabled) {
-        heightUpdateInterval = window.setInterval(updateHeightResponsive, heightConfig.updateInterval);
+        heightUpdateInterval = globalThis.setInterval(
+            updateHeightResponsive,
+            heightConfig.updateInterval,
+        ) as unknown as number;
     }
 
-    // 清理函数
+    // 清理函数（幂等：重复调用不会重复移除实体或抛错）
     function remove() {
+        if (destroyed) return;
+        destroyed = true;
         alive = false;
 
+        // 停止 postRender 监听
+        try {
+            animationHandler();
+        } catch (error) {
+            console.warn('RippleMarker: Failed to remove postRender listener:', error);
+        }
+
         // 清理高度监听
-        if (heightUpdateInterval) {
+        if (heightUpdateInterval !== null) {
             clearInterval(heightUpdateInterval);
             heightUpdateInterval = null;
         }
@@ -716,30 +693,42 @@ export function RippleMarker(
         } catch (error) {
             console.warn('RippleMarker: Failed to access viewer.entities during cleanup:', error);
         }
+        entities.length = 0;
 
-        if (clickHandler) {
-            clickHandler();
+        // 只注销本标点的共享点击条目；最后一个条目注销时完成全局清理
+        if (unregisterClick) {
+            try {
+                unregisterClick();
+            } catch (error) {
+                console.warn('RippleMarker: Failed to unregister click handler:', error);
+            }
+            unregisterClick = null;
         }
-        animationHandler();
     }
 
     // 显示/隐藏控制
     function show() {
+        manualVisible = true;
         entities.forEach((entity) => {
             setEntityVisibility(entity, true, 1);
         });
+        // 立刻按当前相机高度恢复缩放与透明度，避免等到下一次定时更新
+        if (alive) updateHeightResponsive(true);
     }
 
     function hide() {
+        manualVisible = false;
         entities.forEach((entity) => {
             setEntityVisibility(entity, false, 0);
         });
     }
 
     function setVisible(visible: boolean) {
+        manualVisible = visible;
         entities.forEach((entity) => {
             setEntityVisibility(entity, visible, visible ? 1 : 0);
         });
+        if (visible && alive) updateHeightResponsive(true);
     }
 
     return {

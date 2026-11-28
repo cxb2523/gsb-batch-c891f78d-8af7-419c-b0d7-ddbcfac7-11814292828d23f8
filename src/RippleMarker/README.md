@@ -316,9 +316,9 @@ markers.forEach((marker) => marker.remove());
 
 ### RippleMarker 对象方法
 
-- **remove()**: `() => void` - 移除标记及其所有相关实体
-- **show()**: `() => void` - 显示标记
-- **hide()**: `() => void` - 隐藏标记
+- **remove()**: `() => void` - 移除标记及其所有相关实体；幂等，重复调用安全。仅注销本标点的点击条目，最后一个标点移除后自动撤销共享点击并清理 Viewer 上的共享状态
+- **show()**: `() => void` - 显示标记，并按当前相机高度立即恢复缩放与透明度
+- **hide()**: `() => void` - 隐藏标记；隐藏后高度响应式的定时更新不会把实体重新显示出来
 - **setVisible(visible: boolean)**: `(visible: boolean) => void` - 设置可见性
 - **updateHeightResponsive()**: `() => void` - 手动更新高度响应式效果
 
@@ -343,8 +343,11 @@ markers.forEach((marker) => marker.remove());
 ### 🖱️ 事件处理
 
 - 点击事件会返回绑定的 `data` 和点击位置的经纬度
-- 支持多个标记的独立事件处理
-- 自动清理事件监听器，避免内存泄漏
+- **同一 Viewer 上的多个标点共享一次 `LEFT_CLICK` 分发**：无论注册多少个带 `onClick` 的标点，Viewer 上只挂载一个点击监听
+- 点击时按“命中的实体属于哪个标点”精确归属到对应标点的 `onClick`，不同标点互不干扰
+- **每个标点的注册与注销相互独立**：`remove()` 只注销自己的条目，其余标点继续响应点击
+- **最后一个带 `onClick` 的标点被移除后**，会撤销共享的 `LEFT_CLICK` 输入动作并清除 Viewer 上挂载的共享状态；如果注册前已存在点击处理器（如 `ViewerClick`），会将其恢复，空白处点击重新交还给它
+- `remove()` 幂等：重复调用不会重复移除实体，也不会抛错
 
 ### 🎬 动画系统
 

@@ -17,7 +17,7 @@ export function ViewerClick(
     callback: ViewerClickCallback,
 ): () => void {
     const handler = viewer.screenSpaceEventHandler;
-    handler.setInputAction((event: ViewerClickEvent) => {
+    const inputAction = (event: ViewerClickEvent) => {
         // 检查是否点击了实体（如 RippleMarker）
         const pickedObject = viewer.scene.pick(event.position);
         if (pickedObject && pickedObject.id) {
@@ -44,10 +44,16 @@ export function ViewerClick(
         } else {
             console.warn('ViewerClick: 无法获取点击位置的经纬度');
         }
-    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+    };
 
-    // 返回取消绑定的方法
+    handler.setInputAction(inputAction, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+    // 返回取消绑定的方法：仅当当前 LEFT_CLICK 仍是本处理器时才撤销，
+    // 避免误删其它组件（如 RippleMarker 的共享分发）注册的处理器。
     return () => {
-        handler.removeInputAction(Cesium.ScreenSpaceEventType.LEFT_CLICK);
+        const current = handler.getInputAction(Cesium.ScreenSpaceEventType.LEFT_CLICK);
+        if (current === undefined || current === inputAction) {
+            handler.removeInputAction(Cesium.ScreenSpaceEventType.LEFT_CLICK);
+        }
     };
 }

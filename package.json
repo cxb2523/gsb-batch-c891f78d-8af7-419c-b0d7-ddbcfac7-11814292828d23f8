@@ -18,6 +18,8 @@
   "scripts": {
     "build": "tsx scripts/generate-exports.ts && tsup && cpy \"src/styles/**/*.css\" dist/styles --parents && cpy \"dist/**/*\" playground/src/cesium-kit --parents",
     "dev": "tsup src/index.ts --watch --dts --format esm,cjs",
+    "test": "tsx --tsconfig tests/tsconfig.json --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tests/tsconfig.json",
     "clean": "rimraf dist",
     "pack": " npm version patch --no-git-tag-version && npm run build && npm pack",
     "prepublishOnly": "npm run build",

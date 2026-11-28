@@ -78,6 +78,16 @@ npm run play:install
 npm run dev:play
 ```
 
+### 🧪 测试与类型检查
+
+```bash
+# 类型检查（库源码 + 测试）
+npm run typecheck
+
+# 单元测试（点击分发、标点生命周期、可见性、销毁清理）
+npm test
+```
+
 这将同时启动：
 
 - **库构建监听**: 自动监听源码变化并构建到 `dist/`
