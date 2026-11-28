@@ -268,6 +268,20 @@ const easeOut = (p: number) => 1 - (1 - p) ** 3;
 
 const wrapCache = new Map<string, string[]>();
 
+/** Number of cached line-wrappings (mainly for tests and diagnostics). */
+export function wrapCacheSize(): number {
+  return wrapCache.size;
+}
+
+/**
+ * Drops all cached line-wrappings. Entries are keyed by font, width and text, so generating
+ * videos for different texts in one session would otherwise keep the cache growing without bound.
+ * Call once per video generation, before the first frame is rendered.
+ */
+export function clearWrapCache(): void {
+  wrapCache.clear();
+}
+
 /** Grapheme-aware wrapping that prefers breaking at spaces. Cached: text only changes on key presses. */
 function wrap(ctx: Ctx2D, graphemes: string[], maxWidth: number): string[] {
   const key = `${ctx.font}|${maxWidth}|${graphemes.join('')}`;
@@ -287,7 +301,6 @@ function wrap(ctx: Ctx2D, graphemes: string[], maxWidth: number): string[] {
   }
   if (line.length) lines.push(line.join(''));
 
-  if (wrapCache.size > 256) wrapCache.clear();
   wrapCache.set(key, lines);
   return lines;
 }

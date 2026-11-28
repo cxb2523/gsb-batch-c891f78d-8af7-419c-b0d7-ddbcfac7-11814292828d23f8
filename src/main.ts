@@ -122,6 +122,12 @@ let current: { blob: Blob; url: string; mode: Mode } | null = null;
 let rendering = false;
 let overLimit = false;
 let abort: AbortController | null = null;
+/**
+ * Monotonic token of the latest render. Every render captures its own value and only the run whose
+ * token is still current may touch the sheet, progress bar or `current`. A canceled run whose
+ * callbacks settle after a new render started is therefore ignored entirely.
+ */
+let renderSeq = 0;
 
 /**
  * Limits count graphemes, not UTF-16 units (maxlength would count an emoji as 2–11 chars).
@@ -241,6 +247,7 @@ form.addEventListener('submit', async (e) => {
   renderBtn.disabled = true;
   const controller = new AbortController();
   abort = controller;
+  const seq = ++renderSeq; // only this run may update the UI while `seq === renderSeq`
   openSheet({ kind: 'rendering', progress: 0 });
 
   const mode = modeEl.value as Mode;
@@ -250,8 +257,13 @@ form.addEventListener('submit', async (e) => {
 
   try {
     const { makeVideo } = await loadVideoModule();
-    const { blob, duration } = await makeVideo(text, lang, mode, setProgress, controller.signal);
+    // Late progress from a canceled run must never move the new run's progress bar.
+    const onProgress = (fraction: number) => {
+      if (seq === renderSeq) setProgress(fraction);
+    };
+    const { blob, duration } = await makeVideo(text, lang, mode, onProgress, controller.signal);
 
+    if (seq !== renderSeq) return; // superseded by a newer render (or canceled and restarted)
     if (current) URL.revokeObjectURL(current.url);
     current = { blob, url: URL.createObjectURL(blob), mode };
     previewEl.src = current.url;
@@ -275,14 +287,18 @@ form.addEventListener('submit', async (e) => {
     console.error(err);
     const unsupported = err instanceof UnsupportedError;
     track('render_fail', { mode, chars, result: unsupported ? 'unsupported' : 'error' });
-    if (sheet.open) {
+    // A failed stale run must not replace the sheet state of the run that superseded it.
+    if (seq === renderSeq && sheet.open) {
       sheetState = { kind: 'error', unsupported };
       renderSheet();
     }
   } finally {
-    if (abort === controller) abort = null;
-    rendering = false;
-    updateLimit();
+    // Only the still-current run owns these globals; a superseded run leaves them untouched.
+    if (seq === renderSeq) {
+      if (abort === controller) abort = null;
+      rendering = false;
+      updateLimit();
+    }
   }
 });
 
