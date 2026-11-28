@@ -152,6 +152,19 @@ export class Director {
     }, this.opt.relaxAfter);
   }
 
+  /**
+   * A barge-in ends the turn cleanly: fade the face back to neutral now instead
+   * of waiting for the auto-relax, drop that timer so an old one can't clear the
+   * next turn's expression, and release the gesture channels' cooldowns so the
+   * next line's gestures start from the interrupt moment, not the cut-off turn.
+   */
+  interrupt() {
+    clearTimeout(this._relaxTimer);
+    this._relaxTimer = null;
+    this.face.play('neutral');
+    this._lastGesture = { head: -Infinity, hands: -Infinity };
+  }
+
   dispose() {
     clearTimeout(this._relaxTimer);
   }

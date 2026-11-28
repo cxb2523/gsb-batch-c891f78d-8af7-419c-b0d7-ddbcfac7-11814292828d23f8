@@ -438,6 +438,75 @@ describe('MotionEngine', () => {
         expect(engine.face.current).toBeNull();
         expect(decisions).toEqual([]);
       });
+
+      it('fades the face back to neutral on interrupt and cancels the pending auto-relax', async () => {
+        engine.feed('Great news! ');
+        await flush();
+        expect(engine.face.current).toBe('happy');
+        const relaxBefore = engine.director._relaxTimer;
+        expect(relaxBefore).not.toBeNull();
+        engine.interrupt();
+        // The face starts its own fade now, instead of waiting for the 6 s relax.
+        expect(engine.face.current).toBeNull();
+        // The old relax timer is gone, so it cannot clear an expression mid next turn.
+        expect(engine.director._relaxTimer).toBeNull();
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(engine.director._relaxTimer).toBeNull();
+      });
+
+      it('releases both gesture channels at the cut, so a confident gesture in the next turn plays at once', async () => {
+        classify.mockImplementationOnce(async () => answer('happy', 'open_palms'));
+        engine.feed('Let me explain. ');
+        await flush();
+        expect(engine.body.current).toEqual({ head: null, hands: 'open_palms' });
+        engine.interrupt();
+        // stop() hands both channels back immediately, even while the arms fade out.
+        expect(engine.body.current).toEqual({ head: null, hands: null });
+
+        await vi.advanceTimersByTimeAsync(3000);
+        classify.mockImplementationOnce(async () => answer('none', 'point'));
+        engine.feed('A new turn. ');
+        await flush();
+        const gesture = decisions.at(-1).actions.find((a) => a.channel === 'hands');
+        expect(gesture).toMatchObject({ name: 'point', applied: true });
+        expect(gesture.reason).toBeUndefined();
+        expect(engine.body.current.hands).toBe('point');
+      });
+
+      it('keeps reacting to the person: a request sent after the interrupt is classified and plays', async () => {
+        engine.feed('Let me tell you');
+        engine.interrupt();
+        classify.mockResolvedValueOnce(answer('tender'));
+        // The person's line is untouched by the cut: not aborted, not skipped.
+        engine.feed("I'm sad today.", { speaker: 'user', final: true });
+        await flush();
+        expect(classify).toHaveBeenLastCalledWith(
+          { speaker: 'user', text: "I'm sad today." },
+          expect.anything(),
+          expect.anything(),
+        );
+        expect(engine.face.current).toBe('tender');
+        expect(decisions.at(-1)).toMatchObject({ speaker: 'user' });
+        expect(decisions.at(-1).skipped).toBeUndefined();
+      });
+
+      it('drops a late avatar answer carrying a gesture, not just a face change', async () => {
+        let release;
+        classify.mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              release = () => r(answer('sad', 'open_palms'));
+            }),
+        );
+        engine.feed('Bad news. ');
+        await flush();
+        engine.interrupt();
+        release();
+        await flush();
+        expect(engine.face.current).toBeNull();
+        expect(engine.body.current).toEqual({ head: null, hands: null });
+        expect(decisions).toEqual([]);
+      });
     });
 
     describe('dispose', () => {
@@ -475,6 +544,28 @@ describe('MotionEngine', () => {
         await vi.advanceTimersByTimeAsync(10000);
         expect(classify).toHaveBeenCalledTimes(2);
         expect(decisions).toHaveLength(1);
+      });
+
+      it('a classifier answer resolving after dispose writes nothing', async () => {
+        const head = fakeHead();
+        const e = new MotionEngine(head, { classify });
+        const local = [];
+        e.onDecision = (d) => local.push(d);
+        let release;
+        classify.mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              release = () => r(answer('sad', 'open_palms'));
+            }),
+        );
+        e.feed('Bad news. ');
+        await flush();
+        e.dispose();
+        release();
+        await flush();
+        expect(local).toEqual([]);
+        expect(e.face.current).toBeNull();
+        expect(e.body.current).toEqual({ head: null, hands: null });
       });
     });
 

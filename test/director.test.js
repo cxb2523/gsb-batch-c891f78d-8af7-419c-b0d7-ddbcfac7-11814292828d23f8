@@ -174,4 +174,30 @@ describe('Director', () => {
       expect(face.play).toHaveBeenCalledWith('neutral');
     });
   });
+
+  describe('interrupt', () => {
+    it('fades the face to neutral and cancels the pending relax', () => {
+      d.scheduleRelax();
+      d.interrupt();
+      expect(face.play).toHaveBeenCalledWith('neutral');
+      expect(d._relaxTimer).toBeNull();
+      vi.advanceTimersByTime(4000);
+      expect(face.play).toHaveBeenCalledTimes(1); // the old timer never fired
+    });
+
+    it('releases the per-channel cooldowns so the next turn starts clean', () => {
+      d.apply({ hands: choice('wave') }, 'avatar');
+      vi.advanceTimersByTime(100);
+      // Still inside the hands cooldown, so another hand gesture is blocked.
+      expect(d.apply({ hands: choice('clap') }, 'avatar')[0]).toMatchObject({
+        applied: false,
+        reason: 'cooldown',
+      });
+      d.interrupt();
+      const a = d.apply({ hands: choice('clap') }, 'avatar')[0];
+      expect(a).toMatchObject({ applied: true });
+      expect(a.reason).toBeUndefined();
+      expect(body.play).toHaveBeenLastCalledWith('clap');
+    });
+  });
 });

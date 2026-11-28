@@ -99,7 +99,12 @@ export declare class MotionEngine {
         speaker?: 'avatar' | 'user';
         final?: boolean;
     }): void;
-    /** The person cut the avatar off: drop the avatar's pending text and calls. Reactions to the person keep going. */
+    /**
+     * The person cut the avatar off: drop the avatar's pending text and calls and
+     * give it a clean wind-down — body back to the stance, face fading to neutral,
+     * both gesture channels released. Reactions to the person keep going, and the
+     * cut-off turn's late answers or text can no longer change the avatar.
+     */
     interrupt(): void;
     /** Unhook from the avatar and stop everything; the engine can't be used afterwards. */
     dispose(): void;
