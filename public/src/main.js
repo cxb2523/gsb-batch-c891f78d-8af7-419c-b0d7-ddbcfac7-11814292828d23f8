@@ -394,19 +394,54 @@ function createEngine({ stocking }) {
     } else if (camera.view?.enabled) camera.clearViewOffset();
   }
 
-  function markWet(mesh, point, radius) {
+  const stainTriangle = new THREE.Triangle();
+  const stainWeights = new THREE.Vector3();
+
+  // Wet marks live in rest coordinates so they stay anchored to the same spot
+  // of fabric no matter which pose deforms the mesh afterwards.
+  function restPoint(mesh, local, face) {
+    const { position, restPosition } = mesh.geometry.attributes;
+    if (!restPosition) return local.clone();
+    if (face) {
+      stainTriangle.a.fromBufferAttribute(position, face.a);
+      stainTriangle.b.fromBufferAttribute(position, face.b);
+      stainTriangle.c.fromBufferAttribute(position, face.c);
+      stainTriangle.getBarycoord(local, stainWeights);
+      const { x: u, y: v, z: w } = stainWeights;
+      return new THREE.Vector3(
+        restPosition.getX(face.a) * u + restPosition.getX(face.b) * v + restPosition.getX(face.c) * w,
+        restPosition.getY(face.a) * u + restPosition.getY(face.b) * v + restPosition.getY(face.c) * w,
+        restPosition.getZ(face.a) * u + restPosition.getZ(face.b) * v + restPosition.getZ(face.c) * w,
+      );
+    }
+    let nearest = 0;
+    let nearestDistance = Infinity;
+    for (let index = 0; index < position.count; index++) {
+      const distance = (position.getX(index) - local.x) ** 2 +
+        (position.getY(index) - local.y) ** 2 + (position.getZ(index) - local.z) ** 2;
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearest = index;
+      }
+    }
+    return new THREE.Vector3().fromBufferAttribute(restPosition, nearest);
+  }
+
+  function markWet(mesh, point, radius, face) {
     const index = mesh.userData.leg;
     const model = models[index];
     const local = mesh.worldToLocal(point.clone());
+    const rest = restPoint(mesh, local, face);
     const uniforms = mesh.material.uniforms;
-    if (local.y >= uniforms.lengthLimit.value && uniforms.lengthLimit.value < .9) return;
+    if (rest.y >= uniforms.lengthLimit.value && uniforms.lengthLimit.value < .9) return false;
     const stains = uniforms.stains.value;
-    const close = stains.find(stain => stain.w > 0 && Math.hypot(stain.x - local.x, stain.y - local.y, stain.z - local.z) < .021);
+    const close = stains.find(stain => stain.w > 0 && Math.hypot(stain.x - rest.x, stain.y - rest.y, stain.z - rest.z) < .021);
     if (close) close.w = Math.min(.089, Math.max(close.w, radius) * 1.13);
     else {
-      stains[model.nextStain].set(local.x, local.y, local.z, radius);
+      stains[model.nextStain].set(rest.x, rest.y, rest.z, radius);
       model.nextStain = (model.nextStain + 1) % maxStains;
     }
+    return true;
   }
 
   function rippleAt(position) {
@@ -453,9 +488,7 @@ function createEngine({ stocking }) {
   function splash(x, y, quiet = false) {
     const hit = pickLeg(x, y);
     if (!hit) return false;
-    const local = hit.object.worldToLocal(hit.point.clone());
-    if (local.y > hit.object.material.uniforms.lengthLimit.value) return false;
-    markWet(hit.object, hit.point, quiet ? .026 : .046);
+    if (!markWet(hit.object, hit.point, quiet ? .026 : .046, hit.face)) return false;
     spawnDrops(hit.point, quiet ? 7 : 50, quiet ? .55 : 1.01, true);
     if (!quiet) sound.play(.6);
     return true;
@@ -478,7 +511,7 @@ function createEngine({ stocking }) {
         ray.set(point, towardEye.clone().negate());
         const hit = ray.intersectObject(cloth, false)[0];
         if (!hit) continue;
-        markWet(cloth, hit.point, (foot ? .014 : .034) + Math.random() * .024);
+        markWet(cloth, hit.point, (foot ? .014 : .034) + Math.random() * .024, hit.face);
         spawnDrops(hit.point, foot ? 7 : 14, .88, true);
       }
     }
@@ -488,6 +521,7 @@ function createEngine({ stocking }) {
   function dry() {
     for (const model of models) {
       for (const mark of model.cloth.material.uniforms.stains.value) mark.w = 0;
+      model.nextStain = 0;
     }
     for (const { mesh } of droplets) world.remove(mesh);
     for (const { mesh } of ripples) {
@@ -581,43 +615,76 @@ function createEngine({ stocking }) {
     if (thumbnailQueue.size === 1) requestAnimationFrame(drawThumbnail);
   }
 
+  // Capture everything a thumbnail render temporarily touches so the live scene
+  // can be restored exactly, even when requests arrive back to back.
+  function snapshotScene() {
+    return {
+      environment,
+      colorway,
+      pose,
+      rain,
+      slow,
+      wardrobe: wardrobe.map(leg => ({ ...leg })),
+      stains: models.map(model => ({
+        nextStain: model.nextStain,
+        marks: model.cloth.material.uniforms.stains.value.map(mark => mark.clone()),
+      })),
+      visibility: [...droplets, ...ripples].map(({ mesh }) => [mesh, mesh.visible]),
+    };
+  }
+
+  function restoreScene(saved) {
+    rain = saved.rain;
+    slow = saved.slow;
+    setScene(saved.environment, saved.colorway);
+    setMaterial(saved.wardrobe);
+    setPose(saved.pose);
+    saved.stains.forEach(({ nextStain, marks }, index) => {
+      const model = models[index];
+      model.nextStain = nextStain;
+      const stains = model.cloth.material.uniforms.stains.value;
+      marks.forEach((mark, markIndex) => stains[markIndex].copy(mark));
+    });
+    saved.visibility.forEach(([mesh, visible]) => { mesh.visible = visible; });
+  }
+
   function drawThumbnail() {
     const next = thumbnailQueue.entries().next();
     if (next.done) return;
     const [target, config] = next.value;
     thumbnailQueue.delete(target);
     if (target.isConnected) {
-      const current = { environment, colorway, wardrobe, pose };
-      const cachedVisibility = [...droplets, ...ripples].map(({ mesh }) => [mesh, mesh.visible]);
-      cachedVisibility.forEach(([mesh]) => { mesh.visible = false; });
-      setScene(config?.scene ?? environment, config?.backdrop ?? colorway);
-      if (config?.material) setMaterial(config.material);
-      setPose(config?.pose ?? pose);
-      const w = target.width;
-      const h = target.height;
-      thumbCamera.aspect = w / h;
-      backdropMaterial.uniforms.aspect.value = thumbCamera.aspect;
-      thumbCamera.updateProjectionMatrix();
-      orient(thumbCamera, { yaw: .80, pitch: .12, range: 2.22, target: restTarget });
-      const buffer = new THREE.WebGLRenderTarget(w, h);
-      buffer.texture.colorSpace = THREE.SRGBColorSpace;
-      renderer.setRenderTarget(buffer);
-      renderer.render(world, thumbCamera);
-      const pixels = new Uint8Array(w * h * 4);
-      renderer.readRenderTargetPixels(buffer, 0, 0, w, h, pixels);
-      renderer.setRenderTarget(null);
-      backdropMaterial.uniforms.aspect.value = camera.aspect;
-      buffer.dispose();
-      const ctx = target.getContext('2d');
-      const image = ctx.createImageData(w, h);
-      for (let line = 0; line < h; line++) {
-        image.data.set(pixels.subarray((h - line - 1) * w * 4, (h - line) * w * 4), line * w * 4);
+      const saved = snapshotScene();
+      let buffer;
+      try {
+        saved.visibility.forEach(([mesh]) => { mesh.visible = false; });
+        setScene(config?.scene ?? environment, config?.backdrop ?? colorway);
+        if (config?.material) setMaterial(config.material);
+        setPose(config?.pose ?? pose);
+        const w = target.width;
+        const h = target.height;
+        thumbCamera.aspect = w / h;
+        backdropMaterial.uniforms.aspect.value = thumbCamera.aspect;
+        thumbCamera.updateProjectionMatrix();
+        orient(thumbCamera, { yaw: .80, pitch: .12, range: 2.22, target: restTarget });
+        buffer = new THREE.WebGLRenderTarget(w, h);
+        buffer.texture.colorSpace = THREE.SRGBColorSpace;
+        renderer.setRenderTarget(buffer);
+        renderer.render(world, thumbCamera);
+        const pixels = new Uint8Array(w * h * 4);
+        renderer.readRenderTargetPixels(buffer, 0, 0, w, h, pixels);
+        const ctx = target.getContext('2d');
+        const image = ctx.createImageData(w, h);
+        for (let line = 0; line < h; line++) {
+          image.data.set(pixels.subarray((h - line - 1) * w * 4, (h - line) * w * 4), line * w * 4);
+        }
+        ctx.putImageData(image, 0, 0);
+      } finally {
+        renderer.setRenderTarget(null);
+        buffer?.dispose();
+        backdropMaterial.uniforms.aspect.value = camera.aspect;
+        restoreScene(saved);
       }
-      ctx.putImageData(image, 0, 0);
-      setScene(current.environment, current.colorway);
-      setMaterial(current.wardrobe);
-      setPose(current.pose);
-      cachedVisibility.forEach(([mesh, visible]) => { mesh.visible = visible; });
     }
     if (thumbnailQueue.size) requestAnimationFrame(drawThumbnail);
   }
@@ -677,6 +744,15 @@ function createEngine({ stocking }) {
 
   return {
     setScene, setMaterial, setPose, zoom, orbit, resetCamera, bucket, dry, photo, thumbnail,
+    inspect() {
+      return {
+        environment, colorway, pose, rain, slow, mode,
+        wardrobe: wardrobe.map(leg => ({ ...leg })),
+        stains: models.map(model => model.cloth.material.uniforms.stains.value
+          .filter(mark => mark.w > 0)
+          .map(mark => [mark.x, mark.y, mark.z, mark.w])),
+      };
+    },
     setMode(value) { mode = value; lastInput = performance.now(); },
     setRain(value) { rain = value; },
     setSlow(value) { slow = value; },
@@ -694,6 +770,7 @@ function createEngine({ stocking }) {
 
 try {
   const engine = createEngine(await loadMesh(THREE));
+  window.__yusi = engine;
   initUI(engine);
   await engine.present();
   requestAnimationFrame(() => document.body.classList.add('ready'));
