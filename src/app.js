@@ -6,6 +6,13 @@ import {
   orientedSourceDimensions,
 } from './core/geometry.js';
 import {
+  ConversionRegistry,
+  GenerationGate,
+  computeGridStats,
+  projectPaletteId,
+  validateProjectRecord,
+} from './core/conversion-lifecycle.js';
+import {
   analyzeBuildComplexity,
   createPatternFromMatrix,
   deltaE2000,
@@ -124,9 +131,13 @@ import {
       lastAiImageUrl: null,
       renderQueued: false,
       statsQueued: false,
-      converter: null,
-      cancelConversion: null,
-      conversionJob: 0,
+      // 转换生命周期：registry 分配单调递增的“代际”序号，只有最新且未取消
+      // 的代际允许写画布/统计；gate 记录最近一次被接受的成功转换，导出、
+      // 材料列表与草稿保存只对该代际开放，旧 Worker 迟到的结果一律忽略。
+      conversionRegistry: new ConversionRegistry(),
+      conversionWorkers: new Map(),
+      conversionRejectors: new Map(),
+      conversionGate: new GenerationGate(),
       sourceLoadJob: 0,
       hasAutoFit: false,
       sizeMode: 'pattern',
@@ -866,7 +877,7 @@ import {
     }
 
     function conversionInProgress() {
-      return Boolean(state.cancelConversion)||els.convertOverlay.classList.contains('is-visible');
+      return state.conversionRegistry.pendingIds().length>0||els.convertOverlay.classList.contains('is-visible');
     }
 
     function setConversionModal(active,{restoreFocus=true}={}) {
@@ -890,6 +901,15 @@ import {
     }
 
     function blockMutationDuringConversion() {
+      if(!conversionInProgress())return false;
+      toast('toast.conversionBusy');
+      setStatus('status.conversionBlocked');
+      return true;
+    }
+
+    // 导出、材料清单与打印都基于已落定的权威图纸；转换进行中（结果可能被
+    // 取消或被新一代取代）一律拒绝，防止半成品或旧 Worker 结果触发导出。
+    function blockSideEffectsDuringConversion() {
       if(!conversionInProgress())return false;
       toast('toast.conversionBusy');
       setStatus('status.conversionBlocked');
@@ -1709,7 +1729,8 @@ import {
       }
       if(state.dirty&&state.grid.some(value=>value>=0)&&!window.confirm(t('confirm.replaceImage'))){els.imageInput.value='';return;}
       const loadJob=++state.sourceLoadJob;
-      invalidateConversion();
+      // 仅取消在途转换，不预占新代际；真正的新代际由随后的 convertImage 领取。
+      cancelActiveConversions();
       setConversionModal(false,{restoreFocus:false});
       setStatus('status.readingImage');
       try {
@@ -1788,44 +1809,58 @@ import {
         let worker;
         let settled=false;
         let watchdog=0;
-        const finishReject=error=>{if(settled)return;settled=true;window.clearTimeout(watchdog);state.cancelConversion=null;reject(error);};
-        const finishResolve=value=>{if(settled)return;settled=true;window.clearTimeout(watchdog);state.cancelConversion=null;resolve(value);};
+        const forgetWorker=()=>{
+          window.clearTimeout(watchdog);
+          if(state.conversionWorkers.get(jobId)===worker)state.conversionWorkers.delete(jobId);
+          state.conversionRejectors.delete(jobId);
+        };
+        const finishReject=error=>{if(settled)return;settled=true;forgetWorker();reject(error);};
+        const finishResolve=value=>{if(settled)return;settled=true;forgetWorker();resolve(value);};
         try {
           const source = `self.onmessage=function(event){try{const result=(${convertPixels.toString()})(event.data);self.postMessage(result,[result.buffer]);}catch(error){self.postMessage({error:error&&error.message?error.message:String(error)});}}`;
           const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
           worker = new Worker(url);
           URL.revokeObjectURL(url);
-          state.converter = worker;
+          state.conversionWorkers.set(jobId,worker);
+          // 记录每个代际自己的 reject，取消/超时时可终结 Worker 并让对应
+          // Promise 以 cancelled/timeout 落定，避免悬挂的旧 Promise 泄漏。
+          state.conversionRejectors.set(jobId,finishReject);
           watchdog=window.setTimeout(()=>{
-            worker.terminate();if(state.converter===worker)state.converter=null;finishReject(new Error('timeout'));
-          },WORKER_TIMEOUT_MS);
-          state.cancelConversion = () => {
             worker.terminate();
-            if (state.converter === worker) state.converter = null;
-            finishReject(new Error('cancelled'));
-          };
+            finishReject(new Error('timeout'));
+          },WORKER_TIMEOUT_MS);
           worker.onmessage = event => {
             worker.terminate();
-            if (state.converter === worker) state.converter = null;
             if (event.data.error) finishReject(new Error(event.data.error)); else finishResolve(event.data);
           };
-          worker.onerror = error => { worker.terminate(); if (state.converter === worker) state.converter=null; finishReject(error); };
+          worker.onerror = error => { worker.terminate(); finishReject(error); };
           worker.postMessage(payload, [payload.data.buffer]);
         } catch (error) {
           if (worker) worker.terminate();
-          state.converter = null;
           finishReject(new Error('worker-unavailable'));
         }
       });
     }
 
+    // 终结某个代际的 Worker 并拒绝其 Promise；返回该代际是否已失效。
+    function rejectConversion(jobId,error=new Error('cancelled')) {
+      state.conversionRegistry.cancel(jobId);
+      const worker=state.conversionWorkers.get(jobId);
+      if(worker){worker.terminate();state.conversionWorkers.delete(jobId);}
+      const rejector=state.conversionRejectors.get(jobId);
+      if(rejector){state.conversionRejectors.delete(jobId);rejector(error);}
+      return state.conversionRegistry.isStale(jobId);
+    }
+
+    // 用户主动取消：终止所有在途转换，旧结果不再有机会写入。
+    function cancelActiveConversions() {
+      state.conversionRegistry.pendingIds().forEach(jobId=>rejectConversion(jobId));
+    }
+
+    // 发起新一代转换：先让所有旧代际失效并终止其 Worker，再领取递增序号。
     function invalidateConversion() {
-      const cancel=state.cancelConversion;
-      if(cancel)cancel();
-      else state.converter?.terminate();
-      state.converter=null;
-      state.cancelConversion=null;
-      return ++state.conversionJob;
+      cancelActiveConversions();
+      return state.conversionRegistry.start();
     }
 
     async function convertImage() {
@@ -1865,7 +1900,9 @@ import {
           protectDark:state.protectDark
         };
         const result = await runConversion(payload, jobId);
-        if (jobId !== state.conversionJob) return;
+        // 代际校验：只有最新、未取消的转换可以写画布、统计与历史。迟到的
+        // 旧 Worker 结果在此被丢弃，不触发任何导出、材料列表或草稿保存。
+        if (!state.conversionRegistry.settle(jobId)) return;
         state.lastConversionDiagnostics=result.diagnostics?{...result.diagnostics}:null;
         const compactGrid=new Int16Array(result.buffer);
         if(boardContained){
@@ -1875,6 +1912,8 @@ import {
         if(state.smartMode)state.smartPhase='done';
         commitHistory('history.converted');
         renderAll();
+        // 成功转换成为新的权威代际；此后导出/CSV/草稿保存只承认这一代。
+        state.conversionGate.accept(jobId);
         const blankNote = els.whiteMode.value === 'auto' ? t('conversion.backgroundRemoved') : '';
         const mergeNote = result.diagnostics?.usedBeforeMerge > result.selected.length ? t('conversion.colorsMerged',{before:result.diagnostics.usedBeforeMerge,after:result.selected.length}) : '';
         const source=effectiveSourceSize(),span=Math.max(source.width/state.cols,source.height/state.rows);
@@ -1898,17 +1937,21 @@ import {
           requestAnimationFrame(()=>fitCanvasToViewport(false));
         }
       } catch (error) {
-        if (error.message !== 'cancelled' && jobId === state.conversionJob) {
+        // 任何异常（取消、超时、Worker 报错）都意味着该代际没有可接受的结果，
+        // 一律按取消登记，绝不把失败代际记成 latestSettled；界面保留上一次
+        // 成功图纸（历史快照未被污染）。
+        state.conversionRegistry.settle(jobId,{cancelled:true});
+        if (error.message !== 'cancelled' && state.conversionRegistry.current===jobId) {
           const snapshot=state.history[state.historyIndex];if(snapshot)restoreSnapshot(snapshot);
           const timedOut=error.message==='timeout',unsupported=error.message==='worker-unavailable';
           toast(timedOut?'toast.conversionTimeout':unsupported?'toast.workerUnsupported':'toast.conversionFailed', 'error');
           setStatus('status.conversionFailed',{reason:t(timedOut?'status.timeout':unsupported?'status.browserUnsupported':'status.failed')});
         }
       } finally {
-        if (jobId === state.conversionJob) {
+        if (state.conversionRegistry.current===jobId) {
           setConversionModal(false);
           els.convertBtn.disabled = !state.referenceImage;
-          state.converter = null;
+          state.conversionWorkers.delete(jobId);
         }
       }
     }
@@ -2283,6 +2326,7 @@ import {
 
     async function exportPng() {
       if(state.exporting)return;
+      if(blockSideEffectsDuringConversion())return;
       const issues=lineDetailIssues();
       if(issues.total&&!window.confirm(t('confirm.exportIssues',{issues:lineDetailWarningCopy(issues)})))return;
       setExportBusy(true);
@@ -2307,6 +2351,7 @@ import {
 
     function exportMaterialsCsv() {
       if(state.exporting)return;
+      if(blockSideEffectsDuringConversion())return;
       const {counts,total}=getStats(),rows=sortedMaterialRows(counts);
       if(!total){toast('toast.noMaterials','error');return;}
       const lines=[['csv.code','csv.name','csv.hex','csv.count','csv.completed'].map(key=>csvValue(t(key))).join(',')];
@@ -2333,7 +2378,16 @@ import {
     let draftTimer=0;
     function updateRecoveryUI() {
       let available=false;
-      try {const draft=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');available=Boolean(draft?.type==='bead-grid-studio'&&Array.isArray(draft?.grid?.cells)&&draft.grid.cells.some(Boolean));} catch(_) {}
+      try {
+        const draft=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');
+        // 恢复入口只对通过同一套一致性校验的记录出现，损坏或与当前调色板/
+        // 网格不匹配的草稿不再静默提供一个必然失败的“恢复”按钮。
+        const check=validateProjectRecord(draft,{
+          paletteCodes:PALETTE.map(color=>color.code),
+          paletteProviderId: draft?.version===1?null:PALETTE_PROVIDER.id,
+        });
+        available=check.ok&&check.codes.some(Boolean);
+      } catch(_) {}
       els.recoveryActions.hidden=!available||Boolean(state.referenceImage)||state.grid.some(value=>value>=0);
     }
 
@@ -2352,16 +2406,24 @@ import {
     }
 
     function clearDraft() {
+      clearDraftSilently();
+      toast('toast.draftCleared','success');setStatus('status.draftCleared');
+    }
+
+    // 仅移除坏草稿并刷新入口，不覆盖 loadProjectFile 已经给出的错误提示。
+    function clearDraftSilently() {
       try {localStorage.removeItem(DRAFT_KEY);} catch(_) {}
-      updateRecoveryUI();toast('toast.draftCleared','success');setStatus('status.draftCleared');
+      updateRecoveryUI();
     }
 
     async function restoreDraft() {
-      try {
-        const raw=localStorage.getItem(DRAFT_KEY);if(!raw)throw new Error('missing');
-        const file=new File([raw],t('project.recoveryFile'),{type:'application/json'});
-        await loadProjectFile(file,{skipConfirm:true,fromDraft:true});
-      } catch(_) {clearDraft();toast('toast.draftInvalid','error');}
+      const raw=localStorage.getItem(DRAFT_KEY);
+      if(!raw){clearDraft();toast('toast.draftInvalid','error');return;}
+      const file=new File([raw],t('project.recoveryFile'),{type:'application/json'});
+      const ok=await loadProjectFile(file,{skipConfirm:true,fromDraft:true});
+      // 不匹配/损坏的草稿会被 loadProjectFile 拒绝并给出可读提示；为避免
+      // 同一份坏记录在下次启动时再次出现，这里安全清除它，但不清空当前画布。
+      if(!ok)clearDraftSilently();
     }
 
     async function saveBlobToDevice(blob,filename) {
@@ -2393,26 +2455,36 @@ import {
     async function loadProjectFile(file,{skipConfirm=false,fromDraft=false}={}) {
       if(!skipConfirm&&state.dirty&&state.grid.some(value=>value>=0)&&!window.confirm(t('confirm.loadProject'))){els.projectInput.value='';return false;}
       const loadJob=++state.sourceLoadJob;
-      invalidateConversion();
+      // 工程恢复不属于新转换：只终止在途 Worker，绝不留下幻影“转换中”状态。
+      cancelActiveConversions();
       setConversionModal(false,{restoreFocus:false});
+      let rejectedPaletteId='';
       try {
         if(!file||file.size>2*1024*1024) throw new Error('size');
         const text=await file.text();
         if(loadJob!==state.sourceLoadJob)return;
         const project=JSON.parse(text);
-        if(project.type!=='bead-grid-studio'||![1,PROJECT_VERSION].includes(project.version)) throw new Error('version');
-        const cols=project.grid?.cols,rows=project.grid?.rows;
-        if(!Number.isInteger(cols)||!Number.isInteger(rows)||cols<4||cols>160||rows<4||rows>160) throw new Error('dimensions');
-        if(!Array.isArray(project.grid?.cells)||project.grid.cells.length!==cols*rows) throw new Error('cells');
-        const legacy=project.version===1&&project.palette==='universal-screen-64-v1';
+        const legacy=project?.version===1&&project?.palette==='universal-screen-64-v1';
+        // 恢复前一致性校验：网格尺寸、调色板标识与每个单元格色号都必须匹配
+        // 当前调色板，任何一项不符都整体拒绝，绝不渲染越界颜色。
+        const validation=validateProjectRecord(project,{
+          paletteCodes:PALETTE.map(color=>color.code),
+          paletteProviderId: legacy?null:PALETTE_PROVIDER.id,
+        });
+        if(!validation.ok){
+          if(validation.reason==='palette')rejectedPaletteId=projectPaletteId(project)||'unknown';
+          throw new Error(validation.reason);
+        }
+        const {cols,rows}=validation;
         const colorByCode=new Map(PALETTE.map(color=>[color.code,color.index]));
-        const cells=project.grid.cells.map((value,index)=>{
+        const cells=validation.codes.map((value,index)=>{
           if(value===null)return -1;
-          if(typeof value!=='string')throw new Error(`color:${index}`);
           if(legacy){if(!LEGACY_TO_MARD.has(value))throw new Error(`color:${index}`);return LEGACY_TO_MARD.get(value);}
-          if(!colorByCode.has(value))throw new Error(`color:${index}`);
           return colorByCode.get(value);
         });
+        // 防御性复核：映射后的索引必须全部落在当前调色板内。
+        const sanity=computeGridStats(Int16Array.from(cells),PALETTE.length);
+        if(sanity.outOfRange.length)throw new Error('color');
         state.cols=cols;state.rows=rows;state.grid=Int16Array.from(cells);
         const settings=project.settings||{};
         state.selectedColor=legacy?(PALETTE.find(color=>color.code==='H7')?.index??0):(colorByCode.get(settings.selectedColorCode)??Math.round(clamp(settings.selectedColor??0,0,PALETTE.length-1)));
@@ -2428,10 +2500,23 @@ import {
         els.projectTitle.textContent=String(project.title||file.name.replace(/\.bead\.json$|\.json$/i,'')).slice(0,80)||t('project.importedName');
         setProjectSubtitle('project.loadedSubtitle');
         state.referenceImage?.close?.();state.referenceImage=null;state.referenceRaster=null;state.referenceTransforms=[];state.referenceFileName='';state.referenceSourceWidth=0;state.referenceSourceHeight=0;state.sourceAnalysis=null;state.lastConversionDiagnostics=null;state.crop={x:0,y:0,w:1,h:1};state.cropPreview=null;state.cropPreviewBase=null;state.smartMode=false;state.smartPhase='custom';els.fileMeta.hidden=true;els.smartCard.hidden=true;els.detailAdvice.hidden=true;els.stageQualityBanner.hidden=true;els.convertBtn.disabled=true;
+        // 恢复后所有派生数据都基于同一份网格重新计算：材料统计、颜色筛选与
+        // “按色制作”进度不沿用恢复前的任何缓存。
         resetHistory();renderPalette();updateSelectedColor();syncSizeModeUI();syncAspectStatus();renderAll();state.dirty=Boolean(fromDraft);
         if(fromDraft)toast('toast.projectRestored','success');else toast(legacy?'toast.projectMigrated':'toast.projectLoaded','success');
         setStatus(fromDraft?'status.projectRestored':'status.projectLoaded',fromDraft?{cols,rows}:{cols,rows,migration:legacy?t('status.projectMigration'):''});updateRecoveryUI();
-      }catch(error){if(loadJob!==state.sourceLoadJob)return;toast(error.message==='size'?'toast.projectTooLarge':'toast.projectInvalid','error');setStatus('status.projectLoadFailed');}
+        return true;
+      }catch(error){
+        if(loadJob!==state.sourceLoadJob)return false;
+        // 校验在任何 state 写入之前完成，失败时界面保持原状、仍可继续操作。
+        const reason=error?.message||'';
+        if(reason==='size')toast('toast.projectTooLarge','error');
+        else if(reason==='palette')toast(fromDraft?'toast.draftMismatch':'toast.projectPaletteMismatch','error',{palette:rejectedPaletteId});
+        else if(reason==='color')toast(fromDraft?'toast.draftMismatch':'toast.projectColorMismatch','error');
+        else toast(fromDraft?'toast.draftInvalid':'toast.projectInvalid','error');
+        setStatus('status.projectLoadFailed');
+        return false;
+      }
       finally{els.projectInput.value='';}
     }
 
@@ -2702,6 +2787,7 @@ import {
 
     async function printPreview() {
       if(state.exporting)return;
+      if(blockSideEffectsDuringConversion())return;
       const large=Math.max(state.cols,state.rows)>60,tileSpan=state.sizeMode==='board'?Math.min(52,(BOARD_PROFILES[state.boardProfile]||BOARD_PROFILES.mini52).cells):50;
       const pagesX=large?Math.ceil(state.cols/tileSpan):1,pagesY=large?Math.ceil(state.rows/tileSpan):1,pageCount=pagesX*pagesY;
       if(large&&!window.confirm(t('confirm.printPages',{cols:state.cols,rows:state.rows,span:tileSpan,pages:pageCount})))return;
@@ -3169,12 +3255,101 @@ import {
       test('用料占比宽度精确、标签整数化',formatShare(38,380).width==='10.00%'&&formatShare(38,380).label==='10%'&&formatShare(380,380).label==='100%');
       test('不足一成的占比保留一位小数',formatShare(3,380).label==='0.8%'&&formatShare(1,380).label==='0.3%');
 
+      // 转换生命周期：递增代际、取消、快速切换时旧结果必须被忽略。
+      const lifecycle=new ConversionRegistry();
+      const gen1=lifecycle.start(),gen2=lifecycle.start(),gen3=lifecycle.start();
+      test('转换代际严格递增',gen1===1&&gen2===2&&gen3===3&&lifecycle.current===3);
+      test('只有最新代际是当前代际',lifecycle.isCurrent(3)&&lifecycle.isStale(1)&&lifecycle.isStale(2));
+      lifecycle.cancel(gen3);
+      test('被取消的代际不能成功落定',lifecycle.isCancelled(3)&&lifecycle.settle(gen3)===false);
+      const superseded=new ConversionRegistry();const oldId=superseded.start();superseded.start();
+      test('被新转换取代的旧代际结果被拒绝',superseded.settle(oldId)===false&&superseded.latestSettled===0);
+      const gate=new GenerationGate();gate.accept(4);
+      test('副作用闸门只承认最近成功代际',gate.allows(4)&&!gate.allows(3)&&!gate.allows(5));
+
+      // 草稿/工程一致性：尺寸、调色板标识与色号任一不符即拒绝。
+      const draftValidator=project=>validateProjectRecord(project,{paletteCodes:PALETTE.map(color=>color.code),paletteProviderId:PALETTE_PROVIDER.id});
+      const goodDraft=buildProjectData('生命周期自检');
+      test('当前调色板写出的工程通过一致性校验',draftValidator(goodDraft).ok===true);
+      const foreignPalette=JSON.parse(JSON.stringify(goodDraft));foreignPalette.paletteProvider='foreign-palette-v9';foreignPalette.palette='foreign-palette-v9';
+      test('外部调色板草稿被拒绝',draftValidator(foreignPalette).reason==='palette');
+      const wrongSize=JSON.parse(JSON.stringify(goodDraft));wrongSize.grid.cells.pop();
+      test('单元格数量与网格尺寸不符被拒绝',draftValidator(wrongSize).reason==='dimensions');
+      const unknownCode=JSON.parse(JSON.stringify(goodDraft));unknownCode.grid.cells[0]='ZZ9';
+      test('未知色号被拒绝而不是越界渲染',draftValidator(unknownCode).reason==='color');
+      const freshStats=computeGridStats(Int16Array.from([PALETTE.findIndex(c=>c.code==='H7'),-1,PALETTE.findIndex(c=>c.code==='H2')]),PALETTE.length);
+      test('材料统计直接从同一份网格重算',freshStats.total===2&&freshStats.counts.get(PALETTE.findIndex(c=>c.code==='H7'))===1&&freshStats.outOfRange.length===0);
+
       const failed=tests.filter(item=>!item.pass);
       if(failed.length)console.error(`[豆格工坊自检失败] ${JSON.stringify(failed)}`);else console.info(`[豆格工坊自检通过] ${tests.length} 项`);
       return tests;
     }
 
     window.runBeadStudioSelfTests=runSelfTests;
+
+    // 仅供自动化测试与排障使用的生命周期接口。业务流程不依赖该对象；它让
+    // e2e 测试可以确定性地模拟“旧 Worker 迟到”“连续快速换图”等竞态，而不
+    // 依赖 CPU 时序猜测。
+    window.__beadStudioDebug=Object.freeze({
+      ConversionRegistry,
+      GenerationGate,
+      validateProjectRecord,
+      computeGridStats,
+      projectPaletteId,
+      get state(){return state;},
+      get registry(){return state.conversionRegistry;},
+      get gate(){return state.conversionGate;},
+      get paletteCodes(){return PALETTE.map(color=>color.code);},
+      get paletteProviderId(){return PALETTE_PROVIDER.id;},
+      conversionInProgress,
+      // 仅供测试：重置代际计数与在途 Worker 记录，不触碰画布网格。
+      resetLifecycle(){
+        state.conversionRegistry=new ConversionRegistry();
+        state.conversionWorkers=new Map();
+        state.conversionRejectors=new Map();
+      },
+      // 仅供测试：立即写草稿，绕开 500ms 防抖，保证断言时草稿已落盘。
+      async flushDraft(){
+        window.clearTimeout(draftTimer);
+        saveDraftNow();
+        return Boolean(localStorage.getItem('bead-grid-studio:draft:v2'));
+      },
+      // 仅供测试：清掉未保存标记，避免 pagehide/beforeunload 用内存网格覆盖
+      // 测试刻意写入的“坏草稿”，从而能纯粹验证恢复时的一致性校验。
+      clearDirtyForRecoveryTest(){
+        state.dirty=false;
+        window.clearTimeout(draftTimer);
+      },
+      // 模拟一个代际在 Worker 中完成后回传结果，返回该结果是否被接受。
+      simulateConversionResult(jobId,grid){
+        if(state.conversionRegistry.isStale(jobId))return false;
+        const accepted=state.conversionRegistry.settle(jobId);
+        if(!accepted)return false;
+        state.grid=Int16Array.from(grid);
+        state.makingMode=false;state.makingFocusColor=null;state.makingShowAll=false;state.completedColorCodes.clear();
+        commitHistory('history.converted');
+        renderAll();
+        state.conversionGate.accept(jobId);
+        return true;
+      },
+      // 直接跑一次纯量化（不经 Worker），用于确定性的快速切换测试。
+      quantize(payload){return quantizePixels(payload);},
+      // 读取当前画布网格与材料统计的一致性快照。
+      snapshot(){
+        const stats=getStats();
+        return {
+          job:state.conversionRegistry.current,
+          latestAccepted:state.conversionGate.accepted,
+          cols:state.cols,rows:state.rows,
+          grid:Array.from(state.grid),
+          statsTotal:stats.total,
+          statsColors:stats.counts.size,
+          totalBeadsText:els.totalBeads.textContent,
+          usedColorsText:els.usedColors.textContent,
+          conversionInProgress:conversionInProgress(),
+        };
+      },
+    });
 
     function refreshLocalizedUi() {
       applyDocumentTranslations();
@@ -3272,7 +3447,7 @@ import {
       });
       const endCropDrag=event=>{if(!state.cropDrag)return;state.cropDrag=null;try{els.cropCanvas.releasePointerCapture(event.pointerId);}catch(_){}};
       els.cropCanvas.addEventListener('pointerup',endCropDrag);els.cropCanvas.addEventListener('pointercancel',endCropDrag);
-      els.cancelConvertBtn.addEventListener('click',()=>{invalidateConversion();const snapshot=state.history[state.historyIndex];if(snapshot)restoreSnapshot(snapshot);setConversionModal(false);els.convertBtn.disabled=!state.referenceImage;setStatus('status.conversionCanceled');toast('toast.conversionCanceled');});
+      els.cancelConvertBtn.addEventListener('click',()=>{cancelActiveConversions();const snapshot=state.history[state.historyIndex];if(snapshot)restoreSnapshot(snapshot);setConversionModal(false);els.convertBtn.disabled=!state.referenceImage;setStatus('status.conversionCanceled');toast('toast.conversionCanceled');});
 
       document.querySelectorAll('[data-size]').forEach(button=>button.addEventListener('click',()=>{
         state.sizeMode='pattern';syncSizeModeUI();const size=Number(button.dataset.size);let next={cols:size,rows:size};
