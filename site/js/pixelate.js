@@ -21,10 +21,16 @@ let fileName = 'lil-bub.jpg';
 let originalWidth = 0;
 let originalHeight = 0;
 
+// The current photo is the only trusted state. Every pick bumps this number, and only
+// the pick still holding the latest number may replace the picture, name, size or status.
+let loadSequence = 0;
+// True while a picked file is decoding: Save stays off and the slider doesn't touch the old photo.
+let loading = false;
+
 function render() {
-  if (!sourcePixels) return;
   const blockSize = Number(blockSizeInput.value);
   blockSizeOutput.value = `${blockSize}px`;
+  if (!sourcePixels || loading) return;
   const { columns, rows } = blockGrid(source.width, source.height, blockSize);
   grid.width = columns;
   grid.height = rows;
@@ -45,6 +51,7 @@ function useImage(image, name) {
   originalWidth = image.width;
   originalHeight = image.height;
   fileName = name;
+  loading = false;
   canvas.setAttribute('aria-label', `${name}, pixelated`);
   downloadButton.disabled = false;
   render();
@@ -52,7 +59,11 @@ function useImage(image, name) {
 
 // After a file that can't be used: drop the old picture so Save can't write it by mistake.
 function clearImage(message) {
+  loading = false;
   sourcePixels = null;
+  fileName = '';
+  originalWidth = 0;
+  originalHeight = 0;
   context.clearRect(0, 0, canvas.width, canvas.height);
   canvas.setAttribute('aria-label', 'No picture loaded');
   downloadButton.disabled = true;
@@ -60,18 +71,29 @@ function clearImage(message) {
 }
 
 async function loadFile(file) {
+  const sequence = ++loadSequence;
+  downloadButton.disabled = true;
   if (!file.type.startsWith('image/')) {
     clearImage(`${file.name} isn't an image. Pick a JPEG, PNG, WebP or GIF.`);
     return;
   }
+  loading = true;
+  status.textContent = `Loading ${file.name}…`;
   try {
     // Decodes the file as an image only; nothing in it is ever run or uploaded.
     const image = await createImageBitmap(file);
+    if (sequence !== loadSequence) {
+      // A newer pick won the race: drop this result and free its bitmap.
+      image.close();
+      return;
+    }
     useImage(image, file.name);
     image.close();
     status.textContent = `Pixelating ${file.name}`;
     window.plausible?.('Photo Loaded');
   } catch (error) {
+    // A newer pick is already in flight; leave its state alone.
+    if (sequence !== loadSequence) return;
     clearImage(`Couldn't open ${file.name} as an image (${error.message}).`);
   }
 }
@@ -86,7 +108,7 @@ blockSizeInput.addEventListener('input', render);
 // Saves at the original photo's size: the block grid is stretched up without smoothing,
 // so the blocks look the same as on screen, just with more pixels each.
 downloadButton.addEventListener('click', () => {
-  if (!sourcePixels) return;
+  if (!sourcePixels || loading) return;
   const { width, height, capped } = saveSize(originalWidth, originalHeight);
   const output = document.createElement('canvas');
   output.width = width;
@@ -112,9 +134,10 @@ downloadButton.addEventListener('click', () => {
 });
 
 const demo = new Image();
-demo.addEventListener('load', () => useImage(demo, 'lil-bub.jpg'));
+// The example only fills the page until the visitor picks a photo of their own.
+demo.addEventListener('load', () => { if (loadSequence === 0) useImage(demo, 'lil-bub.jpg'); });
 demo.addEventListener('error', () => {
-  status.textContent = 'The example picture failed to load. Choose your own photo above.';
+  if (loadSequence === 0) status.textContent = 'The example picture failed to load. Choose your own photo above.';
 });
 demo.src = 'img/lil-bub.jpg';
 

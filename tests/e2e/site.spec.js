@@ -164,6 +164,79 @@ test('a bad file after a good one clears the picture and disables Save', async (
   await expect(page.locator('#download')).toBeEnabled();
 });
 
+// Makes createImageBitmap take `delay` extra milliseconds for the named file, so tests
+// can watch the loading state and force two picks to finish out of order.
+function slowDownDecode(page, name, delay) {
+  return page.addInitScript(([slowName, wait]) => {
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = async (file, ...rest) => {
+      const image = await decode(file, ...rest);
+      if (file.name === slowName) await new Promise((resolve) => setTimeout(resolve, wait));
+      return image;
+    };
+  }, [name, delay]);
+}
+
+test('a slow decode from an earlier pick never replaces a later pick', async ({ page }) => {
+  await slowDownDecode(page, 'slow.png', 400);
+  await page.goto('/');
+  await expect(page.locator('#download')).toBeEnabled();
+  const before = await canvasFingerprint(page);
+  await page.locator('#file').setInputFiles({ name: 'slow.png', mimeType: 'image/png', buffer: await makePng(page, 600, 400) });
+  // While it decodes, Save is off and the status says the page is working.
+  await expect(page.locator('#status')).toHaveText('Loading slow.png…');
+  await expect(page.locator('#download')).toBeDisabled();
+  // Moving the slider now must not re-render the old photo.
+  await page.locator('#block-size').fill('80');
+  await expect(page.locator('#block-size-value')).toHaveText('80px');
+  expect(await canvasFingerprint(page)).toBe(before);
+  // A second pick that decodes first wins, even though the slow one finishes last.
+  await page.locator('#file').setInputFiles({ name: 'fast.png', mimeType: 'image/png', buffer: await makePng(page, 320, 240) });
+  await expect(page.locator('#status')).toHaveText('Pixelating fast.png');
+  await page.waitForTimeout(600);
+  await expect(page.locator('#status')).toHaveText('Pixelating fast.png');
+  await expect(page.locator('#canvas')).toHaveAttribute('aria-label', 'fast.png, pixelated');
+  expect(await page.locator('#canvas').evaluate((c) => c.width)).toBe(320);
+});
+
+test('a non-image pick cancels a decode still in flight', async ({ page }) => {
+  await slowDownDecode(page, 'slow.png', 400);
+  await page.goto('/');
+  await page.locator('#file').setInputFiles({ name: 'slow.png', mimeType: 'image/png', buffer: await makePng(page, 600, 400) });
+  await expect(page.locator('#status')).toHaveText('Loading slow.png…');
+  await page.locator('#file').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
+  await expect(page.locator('#status')).toContainText("notes.txt isn't an image");
+  // The stale decode finishes later and must stay discarded.
+  await page.waitForTimeout(600);
+  await expect(page.locator('#status')).toContainText("notes.txt isn't an image");
+  await expect(page.locator('#download')).toBeDisabled();
+  await expect(page.locator('#canvas')).toHaveAttribute('aria-label', 'No picture loaded');
+});
+
+test('a good pick after a decode failure saves that photo, not the failed one', async ({ page }) => {
+  await page.goto('/');
+  await page.locator('#file').setInputFiles({ name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('not really a png') });
+  await expect(page.locator('#status')).toContainText("Couldn't open broken.png");
+  await expect(page.locator('#download')).toBeDisabled();
+  await page.locator('#file').setInputFiles({ name: 'recovered.png', mimeType: 'image/png', buffer: await makePng(page, 500, 250) });
+  await expect(page.locator('#status')).toHaveText('Pixelating recovered.png');
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#download').click()]);
+  expect(download.suggestedFilename()).toBe('recovered-pixelated.png');
+  expect(pngSize(await readFile(await download.path()))).toEqual({ width: 500, height: 250 });
+});
+
+test('a saved PNG always matches the latest picked photo', async ({ page }) => {
+  await page.goto('/');
+  await page.locator('#file').setInputFiles({ name: 'big.png', mimeType: 'image/png', buffer: await makePng(page, 900, 600) });
+  await expect(page.locator('#status')).toHaveText('Pixelating big.png');
+  await page.locator('#file').setInputFiles({ name: 'small.png', mimeType: 'image/png', buffer: await makePng(page, 500, 250) });
+  await expect(page.locator('#status')).toHaveText('Pixelating small.png');
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#download').click()]);
+  // File name and pixel size both come from the second photo.
+  expect(download.suggestedFilename()).toBe('small-pixelated.png');
+  expect(pngSize(await readFile(await download.path()))).toEqual({ width: 500, height: 250 });
+});
+
 test('picking and saving a photo trips no Content Security Policy rule', async ({ page }) => {
   // Don't take screenshots in this test: Playwright's screenshot code injects an inline
   // stylesheet that the CSP rightly blocks, which isn't something visitors hit.
