@@ -274,6 +274,9 @@ class BaseRenderCanvas:
 
         # Note that this method is analog to HtmlCanvas.getContext(), except with different context types.
 
+        if self.__is_closed:
+            raise RuntimeError("Cannot get a context from a canvas that is closed.")
+
         context_name = None
         context_class = None
 
@@ -473,6 +476,9 @@ class BaseRenderCanvas:
                 function. If not given or None, the last set draw function is used.
 
         """
+        # A closed canvas does not accept new draws.
+        if self.__is_closed:
+            return
         if draw_function is not None:
             self._draw_frame = draw_function
         if self.__scheduler is not None:
@@ -489,6 +495,9 @@ class BaseRenderCanvas:
         this, consider using a timer. Nevertheless, sometimes you just want to force
         a draw right now.
         """
+        # A closed canvas does not accept new draws.
+        if self.__is_closed:
+            return
         if self.__is_drawing:
             raise RuntimeError("Cannot force a draw while drawing.")
         if self._present_to_screen:
@@ -598,6 +607,13 @@ class BaseRenderCanvas:
                         return
                     raise
 
+            # The draw function may have closed the canvas (e.g. the user
+            # clicked the close button). Do not present to a closed canvas.
+            if self.__is_closed:
+                if scheduler is not None:
+                    scheduler.on_cancel_draw()
+                return
+
             # Perform the presentation process. Might be async
             with log_exception("Present init error"):
                 # Note: if vsync is used, this call may wait a little (happens down at the level of the driver or OS)
@@ -609,10 +625,16 @@ class BaseRenderCanvas:
                         self._finish_present(result)
                     else:
                         result = context._rc_present()
-                        if result["method"] == "async":
-                            result["awaitable"].then(self._finish_present)
-                        else:
+                        if result["method"] != "async":
                             self._finish_present(result)
+                        elif self.__is_closed:
+                            # The canvas was closed while initiating the present.
+                            # Abandon the result; its callback sees the closed
+                            # flag and discards it.
+                            self._cancel_awaitable(result["awaitable"])
+                        else:
+                            awaitable = result["awaitable"]
+                            awaitable.then(self._finish_async_present)
                 except Exception as err:
                     if type(err).__name__ == "DrawCancelled":
                         if scheduler is not None:
@@ -622,8 +644,25 @@ class BaseRenderCanvas:
         finally:
             self.__is_drawing = False
 
+    def _finish_async_present(self, result):
+        """Wrap up an async presentation that was started earlier.
+
+        This is called from the awaitable when the download has completed. The
+        canvas (or the context) may have been closed in the mean time. In that
+        case the result is safely discarded: the closed canvas and its context
+        must not be touched anymore.
+        """
+        if self.__is_closed:
+            return
+        self._finish_present(result)
+
     def _finish_present(self, result):
         """Wrap up the presentation process."""
+
+        # A present that completes after the canvas was closed must not touch
+        # the closed context or the backend.
+        if self.__is_closed:
+            return
 
         with log_exception("Present finish error"):
             method = result.pop("method", "unknown")
@@ -683,12 +722,33 @@ class BaseRenderCanvas:
         return self._size_info["total_pixel_ratio"]
 
     def close(self) -> None:
-        """Close the canvas."""
+        """Close the canvas.
+
+        This method is idempotent: calling it more than once (or re-entering it)
+        is a no-op after the first call. After closing, the canvas no longer
+        accepts new draws or presents. An async present that is still in flight
+        is cancelled (when possible) and its result is discarded, so that it
+        cannot touch the closed canvas or its context.
+        """
         # Note that this function may be called multiple times, and may even be re-entered.
         if self.__is_closed:
             return
         self.__is_closed = True
         errors = []
+        # If a draw is in progress (or its presentation is still in flight), the
+        # scheduler may be waiting for it to complete. Tell it that the frame is
+        # cancelled, because a discarded present will never notify it otherwise.
+        if self.__scheduler is not None:
+            try:
+                self.__scheduler.on_cancel_draw()
+            except Exception as err:
+                errors.append(err)
+        # Any async present that is still in flight is abandoned here: its
+        # completion callback checks the closed flag (see
+        # ``_finish_async_present``) and discards its result. Closing the
+        # context further down also cancels the in-flight download, releasing
+        # its buffer, so a late completion becomes a no-op all the way down.
+        #
         # Unregister
         loop = None
         if self._rc_canvas_group is not None:
@@ -718,6 +778,15 @@ class BaseRenderCanvas:
         # Errors
         if errors:
             raise errors[0]
+
+    @staticmethod
+    def _cancel_awaitable(awaitable):
+        cancel = getattr(awaitable, "cancel", None)
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:
+                pass
 
     def get_closed(self) -> bool:
         """Get whether the window is closed."""

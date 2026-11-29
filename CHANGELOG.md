@@ -13,6 +13,14 @@ Possible sections in each release:
 * Security: in case of vulnerabilities.
 
 
+## [unreleased]
+
+### Fixed
+
+* Closing a canvas while an async (bitmap) present is still downloading no longer leaves a completion callback that touches the closed canvas or context. An in-flight download is cancelled (its buffer is released) and a late result is safely discarded.
+* `close()` is now idempotent, and the context's `_rc_close()` releases its resources exactly once. After closing, the canvas does not accept new draws or presents, and the closed context ignores `set_bitmap()`/`_rc_present()`.
+
+
 ## [3.0.1](https://github.com/pygfx/rendercanvas/releases/tag/3.0.1) - 19-11-2026
 
 ### Fixed

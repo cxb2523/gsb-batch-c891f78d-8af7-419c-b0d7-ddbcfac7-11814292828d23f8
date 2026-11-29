@@ -47,7 +47,12 @@ class BitmapContext(BaseContext):
         nearest-neighbor interpolation (when the bitmap is smaller than the
         physical size), so that applications can provide N times smaller bitmaps
         to produce a pixelated visualization.
+
+        Once the context is closed, calls to this method are ignored.
         """
+
+        if self._closed:
+            return  # the canvas is closed; do not accept new frames
 
         arr = np.asarray(bitmap)
 
@@ -91,7 +96,7 @@ class BitmapContextToBitmap(BitmapContext):
         self._bitmap_and_format = None
 
     def _rc_present(self, *, force_sync: bool = False) -> dict:
-        if self._bitmap_and_format is None:
+        if self._closed or self._bitmap_and_format is None:
             return {"method": "skip"}
 
         bitmap, format = self._bitmap_and_format
@@ -114,7 +119,7 @@ class BitmapContextToBitmap(BitmapContext):
             "format": format,
         }
 
-    def _rc_close(self):
+    def _close_resources(self):
         self._bitmap_and_format = None
 
 
@@ -143,7 +148,7 @@ class BitmapContextToScreen(BitmapContext):
         self._wgpu_context_is_configured = False
 
     def _rc_present(self, *, force_sync: bool = False) -> dict:
-        if self._bitmap_and_format is None:
+        if self._closed or self._bitmap_and_format is None:
             return {"method": "skip"}
 
         # Supported formats are "rgba-u8" and "i-u8" (grayscale).
@@ -176,7 +181,8 @@ class BitmapContextToScreen(BitmapContext):
 
         return present_feedback
 
-    def _rc_close(self):
+    def _close_resources(self):
         self._bitmap_and_format = None
         if self._wgpu_context is not None:
-            self._wgpu_context.unconfigure()
+            wgpu_context, self._wgpu_context = self._wgpu_context, None
+            wgpu_context.unconfigure()

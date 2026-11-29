@@ -23,6 +23,9 @@ class BaseContext:
         self._wgpu_context = None
         # Configuration dict for the backend to influence the present process (only for bitmap present)
         self._present_params = {}
+        # Whether the context is closed. Once closed, a context does not accept
+        # new presents, and its resources are released exactly once.
+        self._closed = False
 
     def __repr__(self):
         return f"<rendercanvas.contexts.{self.__class__.__name__} object at {hex(id(self))}>"
@@ -121,8 +124,25 @@ class BaseContext:
     def _rc_set_present_params(self, **present_params):
         self._present_params = present_params
 
+    @property
+    def is_closed(self) -> bool:
+        """Whether this context has been closed."""
+        return self._closed
+
     def _rc_close(self):
-        """Close context and release resources. Called by the canvas when it's closed."""
+        """Close context and release resources. Called by the canvas when it's closed.
+
+        This is idempotent: the resources are released exactly once, no matter
+        how often this is called. Subclasses should implement
+        ``_close_resources()`` rather than override this method.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._close_resources()
+
+    def _close_resources(self):
+        """Release the resources of this context. Subclasses can override this."""
         pass
 
 
