@@ -1,6 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { usePlayer } from '../context/PlayerContext';
-import { getMediaType, getMimeType, createMediaObjectURL } from '../utils/fileUtils';
+import { getMediaType, getMimeType, createMediaObjectURL, revokeSubtitleUrl } from '../utils/fileUtils';
 
 const MEDIA_ERROR_MESSAGES = {
   1: 'Playback was aborted.',
@@ -17,6 +17,7 @@ export default function MediaEngine() {
   } = state;
   const objectUrlRef = useRef(null);
   const pendingPlayRef = useRef(false);
+  const sourceElementRef = useRef(null);
 
   const currentFile = playlist[currentIndex];
 
@@ -50,6 +51,15 @@ export default function MediaEngine() {
     const media = mediaRef.current;
     const url = objectUrlRef.current;
     if (!media || !url || !currentFile) return;
+
+    // A fresh DOM element (audio <-> video mode swap for the same file) starts
+    // with no source, so it must be (re)armed even though the file did not
+    // change. Without this, the swapped element stays empty and never plays.
+    if (sourceElementRef.current !== media) {
+      sourceElementRef.current = media;
+      pendingPlayRef.current = true;
+    }
+
     if (!pendingPlayRef.current) return;
     pendingPlayRef.current = false;
 
@@ -183,18 +193,25 @@ export default function MediaEngine() {
     };
   }, [currentFile, isVideo, mediaRef, handleTimeUpdate, handleDurationChange, handleProgress, handleEnded, handlePlay, handlePause, handleError]);
 
-  // Apply subtitle track
+  // Recycle subtitle Blob URLs. Every replacement (new subtitle file) and every
+  // clear (Disable Subtitles / Clear Playlist) revokes the previous URL so blob
+  // URLs never leak across tracks or sessions. Runs before the track effect below.
+  useEffect(() => {
+    return () => {
+      revokeSubtitleUrl(subtitleUrl);
+    };
+  }, [subtitleUrl]);
+
+  // Attach the subtitle <track> to the currently rendered media element. This
+  // re-runs whenever the element is swapped (audio <-> video) so a track always
+  // lands on the live element. Track visibility (mode) is owned by VideoViewport,
+  // which needs 'hidden' in audio mode to render cues itself.
   useEffect(() => {
     const media = mediaRef.current;
     if (!media) return;
 
-    // Remove existing tracks
-    while (media.firstChild && media.firstChild.tagName === 'TRACK') {
-      media.removeChild(media.firstChild);
-    }
-    // Also remove any <track> elements that might be there
-    const tracks = media.querySelectorAll('track');
-    tracks.forEach(t => t.remove());
+    // Remove any previously attached tracks (old element content / stale track)
+    media.querySelectorAll('track').forEach(t => t.remove());
 
     if (subtitleUrl) {
       const track = document.createElement('track');
@@ -204,11 +221,8 @@ export default function MediaEngine() {
       track.src = subtitleUrl;
       track.default = true;
       media.appendChild(track);
-
-      // Force the track to show
-      media.textTracks[0].mode = 'showing';
     }
-  }, [subtitleUrl, mediaRef, currentIndex]);
+  }, [subtitleUrl, mediaRef, currentIndex, isVideo, currentFile]);
 
   return null; // This is a logic-only component
 }

@@ -1,4 +1,4 @@
-import { createContext, useContext, useReducer, useCallback, useRef } from 'react';
+import { createContext, useContext, useReducer, useCallback, useRef, useEffect } from 'react';
 
 const PlayerContext = createContext(null);
 
@@ -208,6 +208,15 @@ export function PlayerProvider({ children }) {
     }
     return nextIndex;
   }, [state]);
+
+  // Test-only seam: expose the live controller for automated verification when
+  // explicitly enabled by the test harness. Inert otherwise (and in production
+  // use the global is simply never set).
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.__WEBVLC_TEST__) {
+      window.__webvlcPlayer = { state, dispatch, mediaRef, getNextIndex };
+    }
+  });
 
   return (
     <PlayerContext.Provider value={{ state, dispatch, mediaRef, getNextIndex }}>

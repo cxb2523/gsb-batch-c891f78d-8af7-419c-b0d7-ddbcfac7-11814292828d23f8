@@ -243,6 +243,28 @@ export function assToVttBlob(assText) {
   return URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
 }
 
+/**
+ * Build a text/vtt object URL for any supported subtitle file (.vtt, .srt,
+ * .ass, .ssa, .sub). Returns the Blob URL; the caller owns it and must call
+ * revokeSubtitleUrl when the subtitle is replaced or removed.
+ */
+export function createSubtitleObjectURL(text, filename) {
+  const ext = getExtension(filename);
+  if (ext === 'vtt') {
+    return URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
+  }
+  if (ext === 'ass' || ext === 'ssa') {
+    return assToVttBlob(text);
+  }
+  // .srt and .sub fall back to SRT parsing.
+  return srtToVttBlob(text);
+}
+
+/** Revoke a subtitle Blob URL. Revoking an already-revoked/null URL is a no-op. */
+export function revokeSubtitleUrl(url) {
+  if (url) URL.revokeObjectURL(url);
+}
+
 // Parse M3U/M3U8 playlist files - returns array of filenames
 export function parseM3U(text) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');

@@ -2,6 +2,7 @@ import { useEffect, useRef, useCallback, useState } from 'react';
 import butterchurn from 'butterchurn';
 import butterchurnPresets from 'butterchurn-presets';
 import { usePlayer } from '../context/PlayerContext';
+import { getOrCreateAudioGraph, resumeAudioGraph, closeAudioGraph } from '../utils/audioGraph';
 import styles from './VideoViewport.module.css';
 
 function getPresets() {
@@ -21,8 +22,6 @@ export default function VideoViewport() {
   const containerRef = useRef(null);
   const canvasRef = useRef(null);
   const animFrameRef = useRef(null);
-  const audioContextRef = useRef(null);
-  const sourceRef = useRef(null);
   const visualizerRef = useRef(null);
   const presetIndexRef = useRef(-1);
   const presetIndexHistRef = useRef([]);
@@ -115,59 +114,56 @@ export default function VideoViewport() {
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [isVideo, state.audioVisualization, nextPreset, prevPreset]);
 
-  // Butterchurn visualization
+  // Butterchurn visualization + audio graph ownership.
+  //
+  // The AudioContext and the single MediaElementSource are stored against the
+  // media element (see audioGraph.js) and reused for every track played through
+  // it, so switching songs never creates a second source nor reconnects to the
+  // destination (which would stack the audio and leak analyser nodes). A new
+  // butterchurn visualizer is still created per track to reset its WASM state.
+  //
+  // The graph is closed only when this effect fully tears down because the
+  // element is discarded (audio->video swap, playlist cleared) or the component
+  // unmounts - never on a track switch, and never on StrictMode's remount (the
+  // same element is reused, so getOrCreateAudioGraph hands back the live graph).
   useEffect(() => {
     if (isVideo || !state.audioVisualization) {
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
       }
-      return;
+      return undefined;
     }
 
     const media = mediaRef.current;
     const canvas = canvasRef.current;
-    if (!media || !canvas || !currentFile) return;
+    if (!media || !canvas || !currentFile) return undefined;
 
-    // Setup audio context
-    if (!audioContextRef.current) {
-      try {
-        audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
-      } catch {
-        return;
-      }
-    }
-
-    const ctx = audioContextRef.current;
-    if (ctx.state === 'suspended') {
-      ctx.resume();
-    }
-
-    if (!sourceRef.current) {
-      try {
-        sourceRef.current = ctx.createMediaElementSource(media);
-        sourceRef.current.connect(ctx.destination);
-      } catch {
-        // Already connected
-      }
-    }
+    // Lazily create (or reuse) this element's one-and-only audio graph.
+    const graph = getOrCreateAudioGraph(media);
+    if (!graph) return undefined;
+    resumeAudioGraph(graph);
 
     // Recreate butterchurn visualizer on every track change to reset
-    // internal WASM state and prevent "float unrepresentable" crashes
+    // internal WASM state and prevent "float unrepresentable" crashes.
+    let visualizer;
     try {
-      visualizerRef.current = butterchurn.createVisualizer(ctx, canvas, {
+      visualizer = butterchurn.createVisualizer(graph.ctx, canvas, {
         width: canvas.width || 800,
         height: canvas.height || 600,
         pixelRatio: window.devicePixelRatio || 1,
         textureRatio: 1,
       });
-      visualizerRef.current.connectAudio(sourceRef.current);
+      // Tap the shared source for analysis; does NOT touch destination, so the
+      // manager's single source->destination connection is the only output path.
+      visualizer.connectAudio(graph.source);
+      visualizerRef.current = visualizer;
       const initialIndex = presetIndexRef.current >= 0
         ? presetIndexRef.current
         : Math.floor(Math.random() * presetKeys.length);
       loadPreset(initialIndex, 0);
     } catch {
-      return;
+      return undefined;
     }
 
     let cancelled = false;
@@ -176,7 +172,7 @@ export default function VideoViewport() {
       if (cancelled) return;
       animFrameRef.current = requestAnimationFrame(render);
       try {
-        visualizerRef.current.render();
+        visualizer.render();
       } catch {
         // Butterchurn can throw "float unrepresentable in integer range"
         // from WASM during certain presets or audio transitions.
@@ -200,6 +196,26 @@ export default function VideoViewport() {
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
+      }
+      // Detach this visualizer's analyser graph from the shared source and drop
+      // the reference so its WASM/GL memory can be collected on track switch.
+      try {
+        visualizer.disconnectAudio(graph.source);
+      } catch {
+        // already disconnected
+      }
+      if (visualizerRef.current === visualizer) {
+        visualizerRef.current = null;
+      }
+
+      // Permanently release the Web Audio resources only when this element is
+      // genuinely gone. A same-element re-run (track switch, StrictMode remount,
+      // visualization toggle) keeps the graph alive via getOrCreateAudioGraph.
+      // We deliberately read the *latest* ref here (not the captured `media`)
+      // to detect that the rendered element was replaced.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      if (mediaRef.current !== media) {
+        closeAudioGraph(media);
       }
     };
   }, [isVideo, state.audioVisualization, currentFile, mediaRef, loadPreset]);
@@ -225,16 +241,20 @@ export default function VideoViewport() {
     return () => window.removeEventListener('resize', resize);
   }, [isVideo]);
 
-  // Listen for subtitle cue changes on the audio element
+  // Subtitle cue handling.
+  // - Audio mode: the browser renders nothing, so the track is set to 'hidden'
+  //   (cues still fire) and the active cue text is mirrored into our own overlay,
+  //   keeping it in sync with the current track's subtitles.
+  // - Video mode: the track is 'showing' so the browser natively renders cues.
+  // The effect re-binds on every track/mode change. Stale cue text is cleared
+  // via the cleanup below (and because the overlay only renders while a
+  // subtitle is loaded), so a track without subtitles never shows the previous
+  // song's words.
   useEffect(() => {
-    if (isVideo || !subtitleUrl) {
-      return () => setActiveSubtitle('');
-    }
+    if (!subtitleUrl) return undefined;
 
     const media = mediaRef.current;
-    if (!media) {
-      return () => setActiveSubtitle('');
-    }
+    if (!media) return undefined;
 
     function findSubtitleTrack() {
       for (let i = 0; i < media.textTracks.length; i++) {
@@ -245,7 +265,7 @@ export default function VideoViewport() {
 
     function handleCueChange() {
       const track = findSubtitleTrack();
-      if (track && track.activeCues && track.activeCues.length > 0) {
+      if (!isVideo && track && track.activeCues && track.activeCues.length > 0) {
         const texts = Array.from(track.activeCues).map(cue => cue.text);
         setActiveSubtitle(texts.join('\n'));
       } else {
@@ -253,20 +273,20 @@ export default function VideoViewport() {
       }
     }
 
-    // Wait for the text track to be available
+    // Bind to the subtitle track once available and set the correct mode.
     function attachTrackListener() {
       const track = findSubtitleTrack();
-      if (track) {
-        track.mode = 'hidden'; // hidden so we render manually, but cues still fire
-        track.addEventListener('cuechange', handleCueChange);
-        return () => track.removeEventListener('cuechange', handleCueChange);
-      }
-      return undefined;
+      if (!track) return undefined;
+      track.mode = isVideo ? 'showing' : 'hidden';
+      track.addEventListener('cuechange', handleCueChange);
+      // Sync immediately in case cues are already active when we bind.
+      handleCueChange();
+      return () => track.removeEventListener('cuechange', handleCueChange);
     }
 
     let cleanup = attachTrackListener();
 
-    // If track isn't loaded yet, listen for addtrack event
+    // The <track> may be added a tick after this effect runs; wait for it.
     function handleAddTrack() {
       if (cleanup) cleanup();
       cleanup = attachTrackListener();
@@ -289,6 +309,16 @@ export default function VideoViewport() {
       hideTimerRef.current = setTimeout(() => setShowControls(false), 3000);
     }
   }, [isVideo, isPlaying]);
+
+  // Never leave a pending hide timer running after unmount.
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleDoubleClick = useCallback(() => {
     if (!isVideo) return;

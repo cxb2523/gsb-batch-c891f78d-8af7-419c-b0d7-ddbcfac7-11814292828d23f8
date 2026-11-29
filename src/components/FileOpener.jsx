@@ -2,7 +2,7 @@ import { useCallback, useRef } from 'react';
 import { usePlayer } from '../context/PlayerContext';
 import {
   isMedia, isSubtitle, isPlaylist, getExtension,
-  parseM3U, parsePLS, srtToVttBlob, assToVttBlob,
+  parseM3U, parsePLS, createSubtitleObjectURL,
 } from '../utils/fileUtils';
 
 export default function FileOpener({ children }) {
@@ -65,15 +65,7 @@ export default function FileOpener({ children }) {
     if (subtitleFiles.length > 0) {
       const subFile = subtitleFiles[0]; // Use the first subtitle
       const text = await subFile.text();
-      const ext = getExtension(subFile.name);
-      let url;
-      if (ext === 'vtt') {
-        url = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
-      } else if (ext === 'ass' || ext === 'ssa') {
-        url = assToVttBlob(text);
-      } else {
-        url = srtToVttBlob(text);
-      }
+      const url = createSubtitleObjectURL(text, subFile.name);
       dispatch({ type: 'SET_SUBTITLE', payload: { url, name: subFile.name } });
     }
   }, [dispatch]);
@@ -103,15 +95,7 @@ export default function FileOpener({ children }) {
       const subFiles = files.filter(f => isSubtitle(f.name));
       if (subFiles.length > 0) {
         subFiles[0].text().then(text => {
-          const ext = getExtension(subFiles[0].name);
-          let url;
-          if (ext === 'vtt') {
-            url = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
-          } else if (ext === 'ass' || ext === 'ssa') {
-            url = assToVttBlob(text);
-          } else {
-            url = srtToVttBlob(text);
-          }
+          const url = createSubtitleObjectURL(text, subFiles[0].name);
           dispatch({ type: 'SET_SUBTITLE', payload: { url, name: subFiles[0].name } });
         });
       }

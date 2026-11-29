@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { usePlayer } from '../context/PlayerContext';
-import { isSubtitle, getExtension, srtToVttBlob, assToVttBlob } from '../utils/fileUtils';
+import { createSubtitleObjectURL } from '../utils/fileUtils';
 import styles from './Toolbar.module.css';
 
 export default function Toolbar({ onOpenFiles, onOpenDirectory, onAddFiles, showPlaylist, onTogglePlaylist }) {
@@ -29,15 +29,7 @@ export default function Toolbar({ onOpenFiles, onOpenDirectory, onAddFiles, show
       const file = e.target.files[0];
       if (!file) return;
       const text = await file.text();
-      const ext = getExtension(file.name);
-      let url;
-      if (ext === 'vtt') {
-        url = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
-      } else if (ext === 'ass' || ext === 'ssa') {
-        url = assToVttBlob(text);
-      } else {
-        url = srtToVttBlob(text);
-      }
+      const url = createSubtitleObjectURL(text, file.name);
       dispatch({ type: 'SET_SUBTITLE', payload: { url, name: file.name } });
     };
     input.click();
