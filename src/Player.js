@@ -36,10 +36,15 @@ export default class Player {
     browserName,
     osName,
     volume,
+    // Optional seam used by tests to avoid real network requests. Every
+    // Loader created by this player (including the silence loader and every
+    // per-track Clip) receives this FetchJob factory.
+    fetchJobFactory,
   }) {
     this.browserName = browserName;
     this.osName = osName;
     this.volume = volume;
+    this._fetchJobFactory = fetchJobFactory;
     // Only has a value when the Player is muted.
     this.previousVolume = null;
 
@@ -86,7 +91,9 @@ export default class Player {
     const silenceLoader = new Loader(
       silenceChunkSize,
       getSilenceURL(),
-      this.silenceClipState
+      this.silenceClipState,
+      {},
+      { fetchJobFactory }
     );
     silenceLoader.on('loaderror', (err) => {
       this.ready = false;
@@ -108,6 +115,12 @@ export default class Player {
 
   playNext(track) {
     if (!track) return;
+
+    // Never preload (and therefore never dispose) the track that is currently
+    // playing: its in-flight buffering must not be torn down by a preload.
+    if (this.currentlyPlaying?.url === track.url) {
+      return;
+    }
 
     this._dispose(track.url);
 
@@ -147,11 +160,15 @@ export default class Player {
     if (track.url === currentTrack.url) {
       return this.resume();
     } else {
+      const previousUrl = currentTrack.url;
       const playPromise = this.__DEPRECATED__playTrack(track, track);
       this.onTrackChanged(currentTrack, track);
 
-      if (currentTrack.url) {
-        this._dispose(currentTrack.url);
+      // The replaced track must be fully handed over: cancel its in-flight
+      // chunk requests and timers and drop it from the clip cache. Stopping
+      // playback alone would leave its loader running in the background.
+      if (previousUrl) {
+        this._dispose(previousUrl);
       }
 
       return playPromise;
@@ -190,7 +207,10 @@ export default class Player {
     onBufferProgress(0, 0);
     this.onPlaybackProgress(initialPosition);
 
-    this.stopAll();
+    // Stop the outgoing playback only. Preloaded clips (e.g. the queued next
+    // track) are separate Loader/ClipState instances and must keep their
+    // buffered chunks and in-flight requests so the handoff is seamless.
+    this._stopCurrentPlayback();
 
     try {
       const clip = this._getClip(
@@ -274,7 +294,11 @@ export default class Player {
       throw new ProtonPlayerError('Invalid file size');
     }
 
-    if (this.clips[url]) {
+    // A cached clip that has been disposed must never be reused: its loader
+    // requests were cancelled, its timers torn down and its ClipState reset.
+    // Replaying the same URL therefore gets a brand new instance rather than
+    // the dead one left behind by stopAll()/reset().
+    if (this.clips[url] && !this.clips[url].disposed) {
       return this.clips[url];
     }
 
@@ -289,6 +313,7 @@ export default class Player {
       osName: this.osName,
       browserName: this.browserName,
       useMediaSource: canUseMediaSource(),
+      fetchJobFactory: this._fetchJobFactory,
     });
 
     clip.on('loaderror', (err) => {
@@ -303,13 +328,28 @@ export default class Player {
     return clip;
   }
 
-  stopAll() {
+  // Halts the currently playing clip without touching any preloaded clips.
+  _stopCurrentPlayback() {
+    const current = this.currentlyPlaying;
     this.currentlyPlaying = null;
     this._clearIntervals();
-    Object.keys(this.clips).forEach((k) => {
-      this.clips[k].offAll('loadprogress');
-      this.clips[k].stop();
-    });
+
+    if (current?.clip) {
+      current.clip.offAll('loadprogress');
+      current.clip.stop();
+    }
+  }
+
+  // Full teardown: every cached clip (current playback plus any preloaded
+  // next track) is stopped, disposed and removed from the cache. A clip that
+  // is only stopped keeps pulling audio in the background; disposing cancels
+  // its chunk requests and timers and clears its ClipState.
+  stopAll() {
+    this.currentlyPlaying = null;
+    this.nextTrack = null;
+    this._clearIntervals();
+
+    Object.keys(this.clips).forEach((url) => this._dispose(url));
   }
 
   resume() {
@@ -377,21 +417,17 @@ export default class Player {
 
     this.currentlyPlaying.lastReportedProgress = percent;
 
-    const {
-      url,
-      fileSize,
-      onBufferChange,
-      onBufferProgress,
-      onPlaybackProgress,
-      onPlaybackEnded,
-      lastAllowedPosition,
-    } = this.currentlyPlaying;
+    const { url, fileSize, onBufferChange, onBufferProgress, lastAllowedPosition } =
+      this.currentlyPlaying;
 
     newLastAllowedPosition = newLastAllowedPosition || lastAllowedPosition;
 
     const clip = this.clips[url];
 
-    if (clip) {
+    // The currently playing clip is always cached while it is active. If it
+    // has somehow been disposed already, rebuild it from scratch so we never
+    // drive a dead instance.
+    if (clip && !clip.disposed) {
       return (
         clip.setCurrentPosition(percent, newLastAllowedPosition) || Promise.resolve()
       );
@@ -406,8 +442,6 @@ export default class Player {
       fileSize,
       onBufferChange,
       onBufferProgress,
-      onPlaybackProgress,
-      onPlaybackEnded,
       audioMetadata,
       initialPosition: percent,
       lastAllowedPosition: newLastAllowedPosition,
@@ -421,10 +455,11 @@ export default class Player {
       this._clearIntervals();
     }
 
-    if (!this.clips[url]) return;
+    const clip = this.clips[url];
+    if (!clip) return;
 
-    this.clips[url].offAll('loadprogress');
-    this.clips[url].dispose();
+    clip.offAll('loadprogress');
+    clip.dispose();
     delete this.clips[url];
   }
 

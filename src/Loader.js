@@ -18,8 +18,11 @@ import isFrameHeader from './utils/isFrameHeader';
 
 const DELAY_BETWEEN_FETCHES = 400; // milliseconds
 
+const defaultFetchJobFactory = (url, createChunk, chunkIndex, start, end) =>
+  new FetchJob(url, createChunk, chunkIndex, start, end);
+
 export default class Loader extends EventEmitter {
-  constructor(chunkSize, url, clipState, audioMetadata = {}) {
+  constructor(chunkSize, url, clipState, audioMetadata = {}, options = {}) {
     super();
     this._chunkSize = chunkSize;
     this._url = url;
@@ -41,18 +44,12 @@ export default class Loader extends EventEmitter {
         ? FetchStrategy.LAZY
         : FetchStrategy.GREEDY;
     this._cancelled = false;
-
-    this._clipState.on('chunkIndexManuallyChanged', (newIndex) => {
-      this.cancel();
-      this._initialChunk = newIndex;
-      this._canPlayThrough = false;
-      this._cursor = createFetchCursor({
-        index: newIndex,
-        size: this._clipState.totalChunksCount,
-        strategy: this._fetchStrategy,
-      });
-      this.buffer(false, newIndex);
-    });
+    // Bumped every time the loader is cancelled or re-armed. Every async
+    // continuation captures the current generation and refuses to touch the
+    // loader state when it is stale, so a request started before a seek or
+    // dispose can never write its chunk back into the new state.
+    this._generation = 0;
+    this._createFetchJob = options.fetchJobFactory || defaultFetchJobFactory;
   }
 
   get audioMetadata() {
@@ -68,12 +65,25 @@ export default class Loader extends EventEmitter {
 
   cancel() {
     this._cancelled = true;
+    this._generation += 1;
     this._sleep && this._sleep.cancel();
     Object.keys(this._jobs).forEach((chunkIndex) => {
       this._jobs[chunkIndex].cancel();
       delete this._jobs[chunkIndex];
     });
     this._loadStarted = false;
+  }
+
+  // Cancels any in-flight work and starts a fresh greedy buffering cycle from
+  // `initialChunk`. Unlike calling buffer() after a full load (which would be
+  // a no-op because _loadStarted stays true), this always re-arms the loader,
+  // so seeking within a fully buffered clip or extending the allowed end can
+  // resume fetching.
+  restart(initialChunk) {
+    this.cancel();
+    this.loaded = false;
+    this._canPlayThrough = false;
+    return this.buffer(false, initialChunk);
   }
 
   _getRange(chunkIndex) {
@@ -89,6 +99,10 @@ export default class Loader extends EventEmitter {
       this._canPlayThrough = false;
       this._preloadOnly = preloadOnly;
       this._cancelled = false;
+      // Re-arm into a fresh generation: any in-flight job left over from a
+      // previous cycle (e.g. one still decoding when cancel() ran) must not
+      // resolve into this loader's state.
+      this._generation += 1;
 
       this._cursor = createFetchCursor({
         index: initialChunk,
@@ -96,7 +110,7 @@ export default class Loader extends EventEmitter {
         strategy: preloadOnly ? FetchStrategy.PRELOAD_ONLY : this._fetchStrategy,
       });
 
-      this._fetchNextChunks();
+      this._fetchNextChunks(this._generation);
     }
     return new Promise((resolve, reject) => {
       const ready = preloadOnly ? this._canPlayThrough : this.loaded;
@@ -219,11 +233,15 @@ export default class Loader extends EventEmitter {
     this._cursor = this._cursor.seek(this._clipState.chunkIndex);
   }
 
-  _fetchNextChunks() {
-    if (this._cancelled) return Promise.resolve();
+  _fetchNextChunks(generation = this._generation) {
+    if (this._cancelled || generation !== this._generation) {
+      return Promise.resolve();
+    }
 
     const startTime = Date.now();
-    const nextChunks = this._cursor.chunks().map(this._fetchChunk.bind(this));
+    const nextChunks = this._cursor
+      .chunks()
+      .map((chunkIndex) => this._fetchChunk(chunkIndex, generation));
 
     if (nextChunks.length === 0) {
       return Promise.resolve();
@@ -236,19 +254,19 @@ export default class Loader extends EventEmitter {
     return Promise.all(nextChunks)
       .then(() => this._sleep.wait())
       .then(() => this._seekFetchCursor())
-      .then(() => this._fetchNextChunks())
+      .then(() => this._fetchNextChunks(generation))
       .catch((err) => {
         if (err !== SLEEP_CANCELLED) throw err;
       });
   }
 
-  _fetchChunk(chunkIndex) {
+  _fetchChunk(chunkIndex, generation = this._generation) {
     if (!!this._clipState.chunks[chunkIndex]) {
       return Promise.resolve();
     }
 
     const { start, end } = this._getRange(chunkIndex);
-    const job = new FetchJob(
+    const job = this._createFetchJob(
       this._url,
       this._createChunk.bind(this),
       chunkIndex,
@@ -259,6 +277,13 @@ export default class Loader extends EventEmitter {
     return job
       .fetch()
       .then((chunk) => {
+        // The loader was cancelled, re-armed (seek/setPlaybackPosition) or
+        // disposed while this request was in flight. Its data belongs to an
+        // older position and must never be written back into the new state.
+        if (this._cancelled || generation !== this._generation) {
+          return;
+        }
+
         if (!chunk) return;
 
         if (this._jobs[chunk.index]) {
@@ -280,6 +305,9 @@ export default class Loader extends EventEmitter {
         return Promise.resolve();
       })
       .catch((err = {}) => {
+        if (this._cancelled || generation !== this._generation) {
+          return;
+        }
         err.url = this.url;
         err.customCode = 'COULD_NOT_LOAD';
         this._fire('loaderror', err);

@@ -29,12 +29,17 @@ export default class Clip extends EventEmitter {
     osName,
     browserName,
     useMediaSource,
+    fetchJobFactory,
   }) {
     super();
 
     this.osName = osName;
     this.browserName = browserName;
     this._useMediaSource = useMediaSource;
+    this._disposed = false;
+    // Seam used by tests to avoid real network requests. It is threaded
+    // through every Loader this clip creates.
+    this._fetchJobFactory = fetchJobFactory;
 
     if (this._useMediaSource) {
       this._audioElement = document.querySelector('audio');
@@ -66,6 +71,10 @@ export default class Clip extends EventEmitter {
     this._preBuffered = false;
     this._buffering = false;
     this._buffered = false;
+    // True while setCurrentPosition is repositioning the playhead so the
+    // ClipState `chunkIndexManuallyChanged` listener does not restart the
+    // loader a second time on top of the explicit restart below.
+    this._seeking = false;
 
     this._clipState = new ClipState(fileSize, initialPosition, lastAllowedPosition);
     this._initialChunk = this._clipState.chunkIndex;
@@ -74,12 +83,21 @@ export default class Clip extends EventEmitter {
     if (initialPosition !== 0 && Object.keys(audioMetadata).length === 0) {
       this._preBuffering = true;
       const initialChunkClipState = new ClipState(CHUNK_SIZE);
-      const initialChunkLoader = new Loader(CHUNK_SIZE, this.url, initialChunkClipState);
+      const initialChunkLoader = new Loader(
+        CHUNK_SIZE,
+        this.url,
+        initialChunkClipState,
+        {},
+        { fetchJobFactory }
+      );
+      this._initialChunkLoader = initialChunkLoader;
       initialChunkLoader.on('loaderror', (err) => {
+        if (this._disposed) return;
         this._preBuffering = false;
         this._fire('loaderror', err);
       });
       initialChunkLoader.on('load', () => {
+        if (this._disposed) return;
         this._preBuffering = false;
         this._initLoader(initialChunkLoader.audioMetadata);
       });
@@ -90,7 +108,9 @@ export default class Clip extends EventEmitter {
   }
 
   _initLoader(audioMetadata) {
-    this._loader = new Loader(CHUNK_SIZE, this.url, this._clipState, audioMetadata);
+    this._loader = new Loader(CHUNK_SIZE, this.url, this._clipState, audioMetadata, {
+      fetchJobFactory: this._fetchJobFactory,
+    });
     this._loader.on('canPlayThrough', () => {
       if (this._buffering && !this._preBuffering) {
         this._preBuffered = true;
@@ -109,9 +129,21 @@ export default class Clip extends EventEmitter {
     this._loader.on('playbackerror', (error) => this._fire('playbackerror', error));
     this._loader.on('loaderror', (error) => this._fire('loaderror', error));
     this._loader.on('load', () => this._fire('load'));
+    this._clipState.offAll('chunkIndexManuallyChanged');
+    this._clipState.on('chunkIndexManuallyChanged', (newIndex) => {
+      // setCurrentPosition restarts the loader itself; ignore the event it
+      // triggers to avoid cancelling the freshly started fetch cycle.
+      if (this._seeking) return;
+      this._initialChunk = newIndex;
+      this._loader.restart(newIndex);
+    });
   }
 
   preBuffer(isRetrying = false) {
+    if (this._disposed) {
+      return Promise.reject(new ProtonPlayerError('Clip has been disposed'));
+    }
+
     if (
       this._preBuffered ||
       this._buffered ||
@@ -144,6 +176,10 @@ export default class Clip extends EventEmitter {
   }
 
   buffer(isRetrying = false) {
+    if (this._disposed) {
+      return Promise.reject(new ProtonPlayerError('Clip has been disposed'));
+    }
+
     if (isRetrying && this._shouldStopBuffering) {
       return Promise.reject(new ProtonPlayerError('Clip was paused or disposed'));
     }
@@ -189,18 +225,39 @@ export default class Clip extends EventEmitter {
     this._gain.disconnect(destination, output, input);
   }
 
+  get disposed() {
+    return this._disposed;
+  }
+
   dispose() {
+    this._disposed = true;
     this.stop();
     this._preBuffering = false;
     this._preBuffered = false;
     this._buffering = false;
     this._buffered = false;
     this.loaded = false;
+
+    // The metadata-only loader used when playback starts mid-file can still
+    // be fetching when the clip is replaced; cancel it like the main loader.
+    if (this._initialChunkLoader && this._initialChunkLoader !== this._loader) {
+      this._initialChunkLoader.cancel();
+    }
+
     this._clipState.reset();
     this._fire('dispose');
+    // A disposed clip must not emit into anything anymore; Player drops its
+    // cache entry for this instance and creates a fresh one for the same URL.
+    this.removeAllListeners();
   }
 
   play() {
+    if (this._disposed) {
+      const message = `clip.play() was called on a disposed clip (${this.url})`;
+      warn(message);
+      return Promise.reject(message);
+    }
+
     if (this._playbackState === PLAYBACK_STATE.PLAYING) {
       const message = `clip.play() was called on a clip that was already playing (${this.url})`;
       warn(message);
@@ -235,6 +292,10 @@ export default class Clip extends EventEmitter {
   }
 
   resume() {
+    if (this._disposed) {
+      return Promise.reject(new ProtonPlayerError('Clip has been disposed'));
+    }
+
     let promise;
     if (this._useMediaSource) {
       this._audioElement.volume = this.volume;
@@ -261,6 +322,11 @@ export default class Clip extends EventEmitter {
 
   stop() {
     this._shouldStopBuffering = true;
+
+    // Every timer this clip owns must be torn down so a replaced clip cannot
+    // keep scheduling playback or source-buffer appends in the background.
+    clearTimeout(this._tickTimeout);
+    clearTimeout(this._mediaSourceTimeout);
 
     if (this._useMediaSource) {
       this._stopUsingMediaSource();
@@ -290,6 +356,10 @@ export default class Clip extends EventEmitter {
   }
 
   setCurrentPosition(position = 0, lastAllowedPosition = 1) {
+    if (this._disposed) {
+      return Promise.reject(new ProtonPlayerError('Clip has been disposed'));
+    }
+
     if (this._useMediaSource) {
       this._stopUsingMediaSource();
     } else {
@@ -299,9 +369,28 @@ export default class Clip extends EventEmitter {
     this._playbackState = PLAYBACK_STATE.STOPPED;
     this._fire('stop');
 
+    // Reopen the buffering window first (in case the allowed end moved and
+    // buffering had previously finished), then move the playhead. Keeping
+    // this order matters: the finished flag is computed against the new
+    // allowed end, and a non-adjacent move notifies the loader to restart.
+    this._seeking = true;
+    this._clipState.reopenIfFinished(lastAllowedPosition);
     this._initialChunk = this._clipState.getChunkIndexByPosition(position);
-    this._clipState.lastAllowedChunkIndex = lastAllowedPosition;
     this._clipState.chunkIndex = this._initialChunk;
+    this._seeking = false;
+
+    // Re-arm buffering around the new position. An adjacent move does not
+    // emit `chunkIndexManuallyChanged`, and a clip that had finished loading
+    // would otherwise leave the loader in a permanently no-op state, so the
+    // restart is driven explicitly here. Already-cached chunks are skipped by
+    // the loader; only missing chunks are fetched.
+    if (this._loader) {
+      this._buffered = false;
+      this._preBuffered = false;
+      this._shouldStopBuffering = false;
+      this._loader.restart(this._initialChunk);
+      this.buffer().catch(noop);
+    }
 
     let promise;
 
@@ -656,12 +745,14 @@ export default class Clip extends EventEmitter {
 
   _stopUsingMediaSource() {
     clearTimeout(this._mediaSourceTimeout);
+    this._mediaSourceTimeout = null;
     this._pauseUsingMediaSource();
   }
 
   _stopUsingAudioContext() {
     this._bufferingOffset = this._playbackProgress;
     clearTimeout(this._tickTimeout);
+    this._tickTimeout = null;
     if (this._playbackState === PLAYBACK_STATE.PLAYING) {
       this._gain.gain.value = 0;
       this._gain.disconnect(this.context.destination);

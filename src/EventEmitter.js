@@ -4,9 +4,17 @@ export default class EventEmitter {
   }
 
   offAll(eventName) {
-    if (this.callbacks[eventName]) {
-      this.callbacks[eventName] = [];
+    if (eventName) {
+      if (this.callbacks[eventName]) {
+        this.callbacks[eventName] = [];
+      }
+    } else {
+      this.callbacks = {};
     }
+  }
+
+  removeAllListeners() {
+    this.offAll();
   }
 
   off(eventName, cb) {

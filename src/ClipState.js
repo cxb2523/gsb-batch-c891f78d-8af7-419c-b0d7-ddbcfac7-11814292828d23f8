@@ -19,6 +19,35 @@ export default class ClipState extends EventEmitter {
     this._chunksBufferingFinished = false;
   }
 
+  // Moves the playhead (and the fetch window) to a new position and updates
+  // the point at which playback is allowed to stop. When the allowed end is
+  // extended past a previously reached finish line, buffering is reopened so
+  // the loader can keep pulling chunks.
+  seekTo(position, lastAllowedPosition = this._lastAllowedChunkIndex) {
+    this._lastAllowedChunkIndex = this.getLastChunkIndexByPosition(lastAllowedPosition);
+
+    const newIndex = this.getChunkIndexByPosition(position);
+    this._chunksBufferingFinished =
+      newIndex >= this._totalChunksCount || newIndex >= this._lastAllowedChunkIndex;
+    this._chunkIndex = newIndex;
+  }
+
+  // Reopens a finished buffering state when the allowed end is extended
+  // (e.g. via setPlaybackPosition). Returns true when buffering resumes.
+  reopenIfFinished(newLastAllowedPosition) {
+    const newLastAllowedChunkIndex =
+      this.getLastChunkIndexByPosition(newLastAllowedPosition);
+    if (
+      this._chunksBufferingFinished &&
+      newLastAllowedChunkIndex > this._lastAllowedChunkIndex &&
+      newLastAllowedChunkIndex < this._totalChunksCount
+    ) {
+      this._chunksBufferingFinished = false;
+    }
+    this._lastAllowedChunkIndex = newLastAllowedChunkIndex;
+    return !this._chunksBufferingFinished;
+  }
+
   isChunkReady(wantedChunk) {
     const chunk = this._chunks[wantedChunk];
     return chunk && !Number.isNaN(chunk.duration);
@@ -86,14 +115,6 @@ export default class ClipState extends EventEmitter {
   }
 
   set lastAllowedChunkIndex(position) {
-    const newLastAllowedChunkIndex = this.getLastChunkIndexByPosition(position);
-    if (
-      this._chunksBufferingFinished &&
-      newLastAllowedChunkIndex > this._lastAllowedChunkIndex &&
-      newLastAllowedChunkIndex < this._totalChunksCount
-    ) {
-      this._chunksBufferingFinished = false;
-    }
-    this._lastAllowedChunkIndex = newLastAllowedChunkIndex;
+    this.reopenIfFinished(position);
   }
 }
