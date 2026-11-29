@@ -2,6 +2,15 @@
 
 Each version is a release, newest first. The app shows this log under Edit, at the foot of the page list.
 
+## v0.11.6 (2026-10-06): A clean look change
+
+Changing a look is one clean change of the glyph cache now: the flap that is turning lands in the new look, and a thumbnail follows it, without the screen flickering or rebuilding what it already had.
+
+- **The flap that is turning finishes in the look it began in, then lands in the new one.** A look change never cuts a flip short or flashes the old letter where the new one belongs.
+- **A look change keeps the glyphs it had.** The board remembers the last few looks' letters, so going back to one you have seen is instant: nothing is drawn again. Only a look you have not used for a while is let go.
+- **Thumbnails follow the same change.** A board drawn in its own look, on another level, redraws in its new look at the same moment, and a board whose look did not change is left as it is.
+- **A face that is already loaded is not rebuilt.** Changing back to a look whose type is already in the browser keeps the letters it drew, rather than redrawing them.
+
 ## v0.11.5 (2026-10-05): Help
 
 Help is one press away now, from the bar, the editor or the ? key, and the guide has caught up with the last few releases.

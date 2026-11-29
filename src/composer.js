@@ -266,7 +266,7 @@ export class Composer {
         h('span', { 'aria-hidden': 'true' }, open ? '−' : '+'), h('span', null, `${t.drafts} (${list.length})`)),
       open ? [h('span', { class: 'sf-hint' }, list.length ? t.draftsNote : t.noDrafts),
         list.map(d => h('div', { class: 'sf-draft' },
-          this.ed.thumb('drf-' + d.id, d.h, d.w, () => d.cells, this.app.themeNow()),
+          this.ed.thumb('drf-' + d.id, d.h, d.w, () => d.cells, () => this.app.themeNow()),
           h('span', null, when(d.t)),
           h('button', { class: 'sf-small-btn', 'data-k': 'draft-' + d.id, onclick: () => this.write(toCells({ cells: d.cells }, zd.h, zd.w)) }, t.use)))] : null);
   }

@@ -207,24 +207,40 @@ export class Editor {
   // ---------- thumbnails ----------
   // A canvas that the static renderer fills once the drawer is on the page. fn returns
   // the grid, so live boards (a clock) can be redrawn without rebuilding the drawer.
+  // theme is a theme id, or a function returning one, for a thumbnail that follows the
+  // screen's look (the zone diagram, a tile's preview): it is read at paint time, so a look
+  // change reaches the thumbnail in the same frame, without the drawer being rebuilt.
   thumb(key, rows, cols, fn, theme, extra) {
     this.specs.set(key, { rows, cols, fn, theme, pad: 0.35 });
     return h('canvas', Object.assign({ class: 'sf-thumb', 'data-thumb': key, style: `aspect-ratio:${aspect(rows, cols)}`, 'aria-hidden': 'true' }, extra || {}));
   }
+  thumbTheme(sp) { return typeof sp.theme === 'function' ? sp.theme() : sp.theme; }
   paintThumbs(force) {
     const root = this.app.drawer; if (!root) return;
     root.querySelectorAll('canvas[data-thumb]').forEach(cv => {
       const sp = this.specs.get(cv.dataset.thumb); if (!sp) return;
+      const theme = this.thumbTheme(sp);
       let grid; try { grid = sp.fn(); } catch { grid = blank(sp.rows, sp.cols); }
-      const r = cv.getBoundingClientRect(), sig = sp.theme + sp.rows + 'x' + sp.cols + Math.round(r.width) + ':' + grid.map(x => x.join('')).join('|');
-      if (!force && cv._sig === sig) return;
-      cv._sig = sig; renderStatic(cv, { rows: sp.rows, cols: sp.cols, grid, theme: sp.theme, pad: sp.pad });
+      const r = cv.getBoundingClientRect(), sig = theme + sp.rows + 'x' + sp.cols + Math.round(r.width) + ':' + grid.map(x => x.join('')).join('|');
+      // A thumbnail drawn in another look is drawn again even when its grid and size are the
+      // same: the look is part of what the canvas says (0.11.6). The look it was drawn in is
+      // kept on the canvas, so a follow-the-screen thumb notices a switch even if its spec's
+      // theme is unchanged. An unchanged look and size is left alone; one never drawn (its
+      // CSS box had no size yet) is always tried again.
+      if (!force && cv._sig === sig && cv.dataset.theme === String(theme)) return;
+      const ok = renderStatic(cv, { rows: sp.rows, cols: sp.cols, grid, theme, pad: sp.pad });
+      if (ok) { cv._sig = sig; cv.dataset.theme = String(theme); }
     });
   }
   refreshThumbs(soon) {
     if (soon) { clearTimeout(this.thT); this.thT = setTimeout(() => this.paintThumbs(), 60); return; }
     this.paintThumbs();
   }
+  // The look on the screen changed, told by the board once (renderer [D]). Every thumbnail
+  // that follows the screen's look is drawn again now, in the look it is in now, in this same
+  // frame, rather than on the next poll; one drawn in another look (a look sheet's card, a
+  // page in its own look) is left alone by the same signature guard.
+  lookChanged() { this.paintThumbs(); }
   // a board's own size (0.10.1), else its playlist's, else the screen's
   pageGrid(p, b) { const src = p && p.size ? p : b, d = src ? this.app.dimsOf(src) : this.app.dims(); return () => compose(p, d.rows, d.cols, Date.now(), this.lang, this.app.live.data); }
   pageDims(p, b) { return this.app.dimsOf(p && p.size ? p : b); }
@@ -319,7 +335,7 @@ export class Editor {
     // the button below
     const strip = h('div', { class: 'sf-strip' }, b.pages.slice(0, 12).map((p, i) => { const pd = this.pageDims(p, b); return h('button', { class: 'sf-strip-item' + (i === on ? ' on' : ''), 'data-k': 'strip-' + i,
       onclick: () => many && !p.missing ? this.go({ sec: 'my', lv: 'bp', bp: p.id }) : this.go({ sec: 'sb', lv: 'board', sb: b.id, bd: p.id, from: 'boards' }) },
-      this.thumb('st-' + p.id, pd.rows, pd.cols, this.pageGrid(p, b), this.pageTheme(p, b)), h('span', null, p.name || `${t.page} ${i + 1}`)); }));
+      this.thumb('st-' + p.id, pd.rows, pd.cols, this.pageGrid(p, b), () => this.pageTheme(p, b)), h('span', null, p.name || `${t.page} ${i + 1}`)); }));
     const onPage = b.pages[on] || b.pages[0];
     const card = h('section', { class: 'sf-box sf-now-card' },
       h('div', { class: 'sf-row between' }, h('strong', { class: 'sf-now-name' }, b.name), h('span', { class: 'sf-meta' }, (many ? t.boardsInTurn(b.pages.length) : t.kindBoard) + ' · ' + app.sizeLabel(b))),
@@ -412,7 +428,7 @@ export class Editor {
       const d = this.pageDims(p, b), wins = pageWins(p), when = wins.length ? this.winLabel(wins[0]) + (wins.length > 1 ? ` +${wins.length - 1}` : '') : t.anyTime;
       return h('li', { class: 'sf-pl' + (this.E.drag === i ? ' drag' : ''), 'data-pl': i, style: `--hue:${hueOf(b, i)}` },
         h('button', { class: 'sf-pl-open', 'data-k': 'page-' + i, onclick: () => this.openBoard(i, 'boards') },
-          this.thumb('pg-' + p.id, d.rows, d.cols, this.pageGrid(p, b), this.pageTheme(p, b)),
+          this.thumb('pg-' + p.id, d.rows, d.cols, this.pageGrid(p, b), () => this.pageTheme(p, b)),
           h('span', { class: 'sf-pl-text' },
             h('span', { class: 'sf-pl-name' }, p.missing ? t.notHereYet2 : p.name || `${t.page} ${i + 1}`),
             h('span', { class: 'sf-pl-meta' }, when, p.alone && wins.length ? h('span', { class: 'sf-tag' }, t.aloneTag) : null),
@@ -541,7 +557,7 @@ export class Editor {
       const p0 = bd.pages.find(p => !p.missing) || bd.pages[0], d = this.pageDims(p0, bd), here = i === app.active;
       return h('div', { class: 'sf-sb-card' + (here ? ' current' : ''), 'data-sb': i },
         h('button', { class: 'sf-sb-open', 'data-k': 'sb-' + i, onclick: () => this.openStoryboard(i, 'boards') },
-          this.thumb('sb-' + bd.id, d.rows, d.cols, () => compose(p0, d.rows, d.cols, now, this.lang, app.live.data), this.pageTheme(p0, bd)),
+          this.thumb('sb-' + bd.id, d.rows, d.cols, () => compose(p0, d.rows, d.cols, now, this.lang, app.live.data), () => this.pageTheme(p0, bd)),
           h('span', { class: 'sf-board-text' }, h('strong', null, bd.name, here ? h('span', { class: 'sf-tag on-now' }, t.onNowTag) : null),
             h('span', { class: 'sf-meta' }, `${t.boardsInTurn(bd.pages.length)} · ${app.sizeLabel(bd)}`))),
         this.more('sb-' + i, this.sbVerbs(i)));
@@ -550,7 +566,7 @@ export class Editor {
       const d = app.dimsOf(bp), on = onNow && onNow.id === bp.id, inPl = app.usedIn(bp.id);
       return h('div', { class: 'sf-bcell' + (on ? ' on' : ''), 'data-bp': bp.id },
         h('button', { class: 'sf-bcell-open', 'data-k': 'bp-' + bp.id, onclick: () => this.go({ sec: 'my', lv: 'bp', bp: bp.id }) },
-          h('span', { class: 'sf-well' }, this.thumb('bp-' + bp.id, d.rows, d.cols, () => compose(bp.page, d.rows, d.cols, now, this.lang, app.live.data), app.themeOf(bp))),
+          h('span', { class: 'sf-well' }, this.thumb('bp-' + bp.id, d.rows, d.cols, () => compose(bp.page, d.rows, d.cols, now, this.lang, app.live.data), () => app.themeOf(bp))),
           h('span', { class: 'sf-bcell-text' }, h('strong', null, bp.name), h('span', { class: 'sf-mono sf-bcell-look' }, app.sizeLabel(bp), swatchEl(app, ownLook(bp), bp)),
             on ? h('span', { class: 'sf-tag on-now' }, t.onNowTag) : inPl.length ? h('span', { class: 'sf-meta' }, t.inN(inPl.length)) : null)),
         this.more('bp-' + bp.id, this.bpVerbs(bp)));
@@ -699,7 +715,7 @@ export class Editor {
         left: ((g.pad + z.c * (GEOM.tileW + GEOM.gapX) - GEOM.gapX / 2) / g.uw * 100).toFixed(3) + '%', top: ((g.pad + z.r * (1 + GEOM.gapY) - GEOM.gapY / 2) / g.uh * 100).toFixed(3) + '%',
         width: ((z.w * GEOM.tileW + z.w * GEOM.gapX) / g.uw * 100).toFixed(3) + '%', height: ((z.h + z.h * GEOM.gapY) / g.uh * 100).toFixed(3) + '%' });
       diagram = h('div', { class: 'sf-diagram' },
-        this.thumb('diag', d.rows, d.cols, this.pageGrid(p, b), this.app.themeNow()),
+        this.thumb('diag', d.rows, d.cols, this.pageGrid(p, b), () => this.app.themeNow()),
         zs.map((z, k) => { const bx = box(z), tile = tileFor(p.zones[k]);
           return h('button', { class: 'sf-zone-box', 'data-zone': k, tabIndex: -1, 'aria-hidden': 'true', style: `left:${bx.left};top:${bx.top};width:${bx.width};height:${bx.height}`,
             onclick: () => this.openZone(k), onmouseenter: () => this.hover(k), onmouseleave: () => this.hover(null) },
@@ -886,7 +902,7 @@ export class Editor {
         h('div', { class: 'sf-tiles' + (wide ? ' one' : '') }, tiles.map(x => x.later
           ? h('div', { class: 'sf-tile later' }, h('strong', null, this.L(x.name)), h('span', null, t.later))
           : h('button', { class: 'sf-tile', 'aria-pressed': String(cur === x), 'data-k': 'tile-' + x.id, onclick: () => this.pick(x) },
-            this.thumb('tile-' + x.id, zd.h, zd.w, () => this.previewGrid(x, zd, now, pl, this.app.themeNow()), this.app.themeNow()),
+            this.thumb('tile-' + x.id, zd.h, zd.w, () => this.previewGrid(x, zd, now, pl, this.app.themeNow()), () => this.app.themeNow()),
             h('span', { class: 'sf-tile-text' }, h('strong', null, this.L(x.name)), h('span', null, this.L(x.desc)))))));
     }).filter(Boolean);
     return h('div', { class: 'sf-groups' }, groups.length ? groups : h('p', { class: 'sf-note big' }, t.noResults));
@@ -1172,7 +1188,7 @@ export class Editor {
       h('span', { class: 'sf-hint' }, o.url ? t.firstItem : t.sampleFeed),
       h('code', { class: 'sf-code' }, first ? JSON.stringify(first, null, 1).slice(0, 400) : data && data.err ? t.feedErr : t.loadingFeed),
       h('span', { class: 'sf-hint' }, t.prints),
-      this.thumb('urlprev', zd.h, zd.w, () => compose({ layout: 'full', zones: [{ ch: 'url', o: prevO }] }, zd.h, zd.w, Date.now(), this.lang, pl), this.app.themeNow(), { class: 'sf-thumb big' }),
+      this.thumb('urlprev', zd.h, zd.w, () => compose({ layout: 'full', zones: [{ ch: 'url', o: prevO }] }, zd.h, zd.w, Date.now(), this.lang, pl), () => this.app.themeNow(), { class: 'sf-thumb big' }),
       unknown.length ? h('span', { class: 'sf-hint warn', role: 'status' }, unknown.map(k => t.unknownToken(k)).join(' ')) : null);
   }
 
@@ -1245,7 +1261,7 @@ export class Editor {
   tplCard(tp, section, muted) {
     const t = this.t, app = this.app, now = Date.now(), nb = this.tplBoard(tp.id), d = app.dimsOf(nb);
     return h('button', { class: 'sf-template', 'data-k': 'tpl-' + tp.id, onclick: () => this.go({ sec: 'ex', lv: 'tpl', tpl: tp.id, section: section || tp.section }) },
-      this.thumb('tpl-' + tp.id, d.rows, d.cols, () => compose(nb.pages[0], d.rows, d.cols, now, this.lang, previewLive(Object.assign({}, app.live.data, { loc: nb.loc || app.live.data.loc }), now)), app.themeOf(nb.pages[0])),
+      this.thumb('tpl-' + tp.id, d.rows, d.cols, () => compose(nb.pages[0], d.rows, d.cols, now, this.lang, previewLive(Object.assign({}, app.live.data, { loc: nb.loc || app.live.data.loc }), now)), () => app.themeOf(nb.pages[0])),
       h('span', { class: 'sf-tile-text' }, h('strong', null, tp.name[this.lang], app.shown().from === tp.id ? h('span', { class: 'sf-tag on-now' }, t.onNowTag) : null), h('span', null, `${tp.desc[this.lang]} · ${t.boardsCount(nb.pages.length)}`)));
   }
   // The templates of a section that can work for this place, and the ones that cannot yet.
@@ -1273,7 +1289,7 @@ export class Editor {
       this.tplSizeEl(tp),
       h('ol', { class: 'sf-pls' }, nb.pages.map((p, i) => h('li', { class: 'sf-pl tpl-row', style: `--hue:${hueOf(nb, i)}` },
         h('div', { class: 'sf-pl-open static' },
-          this.thumb(`tp-${tp.id}-${i}`, d.rows, d.cols, () => compose(p, d.rows, d.cols, now, this.lang, previewLive(app.live.data, now)), app.themeOf(p)),
+          this.thumb(`tp-${tp.id}-${i}`, d.rows, d.cols, () => compose(p, d.rows, d.cols, now, this.lang, previewLive(app.live.data, now)), () => app.themeOf(p)),
           h('span', { class: 'sf-pl-text' }, h('span', { class: 'sf-pl-name' }, p.name || `${t.page} ${i + 1}`), h('span', { class: 'sf-pl-meta' }, `${p.dur} s`))),
         h('div', { class: 'sf-row' },
           h('button', { class: 'sf-small-btn', 'data-k': `tpl-save-${i}`, disabled: app.blueprints.length >= MAX_MY, onclick: () => this.saveToMy(p, { kind: 'template', id: tp.id }, Object.assign({ size: sizeOf(nb) }, d), nb.theme) }, t.mSave),
@@ -1462,7 +1478,10 @@ export class Editor {
         sec.keys ? h('dl', { class: 'sf-keys' }, sec.keys.map(([k, d]) => h('div', null, h('dt', null, k.split(' ').map(x => h('kbd', null, x))), h('dd', null, d)))) : null)));
   }
   helpFig(kind) {
-    const b = this.app.cur(), T = b.theme, sv = this.lang === 'sv', t = this.t;
+    const b = this.app.cur(), sv = this.lang === 'sv', t = this.t;
+    // the board's own look as the theme it draws in (a composed look has no 0.10 theme id to
+    // fall back on), read at paint time so the figure follows a look change with the drawer's
+    const T = () => this.app.themeOf(b.pages[0] || b);
     const grid = (rows, cols, lines) => { const g = blank(rows, cols); lines.forEach((l, r) => { const a = [...l], off = Math.floor((cols - a.length) / 2); a.forEach((c, j) => { if (g[r] && off + j >= 0 && off + j < cols) g[r][off + j] = c; }); }); return g; };
     if (kind === 'board') {
       const d = this.app.dims(), p = b.pages[0];

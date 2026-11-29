@@ -3,6 +3,28 @@
 
 export const CHANGELOG = [
   {
+    v: '0.11.6', date: '2026-10-06',
+    tag: { en: 'A clean look change', sv: 'Ett rent utseendebyte' },
+    desc: {
+      en: 'Changing a look is one clean change of the glyph cache now: the flap that is turning lands in the new look, and a thumbnail follows it, without the screen flickering or rebuilding what it already had.',
+      sv: 'Att byta utseende är nu ett rent byte av teckencachen: fliken som vänder landar i det nya utseendet, och en miniatyr följer med, utan att skärmen flimrar eller bygger om det den redan hade.'
+    },
+    items: {
+      en: [
+        '**The flap that is turning finishes in the look it began in, then lands in the new one.** A look change never cuts a flip short or flashes the old letter where the new one belongs.',
+        '**A look change keeps the glyphs it had.** The board remembers the last few looks\' letters, so going back to one you have seen is instant: nothing is drawn again. Only a look you have not used for a while is let go.',
+        '**Thumbnails follow the same change.** A board drawn in its own look, on another level, redraws in its new look at the same moment, and a board whose look did not change is left as it is.',
+        '**A face that is already loaded is not rebuilt.** Changing back to a look whose type is already in the browser keeps the letters it drew, rather than redrawing them.'
+      ],
+      sv: [
+        '**Fliken som vänder blir klar i utseendet den började i, och landar sedan i det nya.** Ett utseendebyte avbryter aldrig en vändning eller blinkar den gamla bokstaven där den nya ska vara.',
+        '**Ett utseendebyte behåller de tecken det hade.** Tavlan minns de senaste utseendenas bokstäver, så att gå tillbaka till ett du sett går direkt: inget ritas om. Bara ett utseende du inte använt på ett tag släpps.',
+        '**Miniatyrer följer samma byte.** En tavla som ritas i sitt eget utseende, på en annan nivå, ritas om i sitt nya utseende i samma stund, och en tavla vars utseende inte ändrats lämnas som den är.',
+        '**Ett typsnitt som redan är laddat byggs inte om.** Att byta tillbaka till ett utseende vars typsnitt redan finns i webbläsaren behåller bokstäverna det ritade, i stället för att rita dem igen.'
+      ]
+    }
+  },
+  {
     v: '0.11.5', date: '2026-10-05',
     tag: { en: 'Help', sv: 'Hjälp' },
     desc: {

@@ -138,6 +138,8 @@ export class App {
     this.board = new Board(this.canvas, Object.assign(this.boardOpts(), { transparent: this.transparent,
       onLayout: r => { this.placePlate(r); if (this.ambient) this.ambient.placeRing(r); },
       onSlow: () => { if (this.ambient) this.ambient.slow(); },   // the quality ladder (0.11.1)
+      // a look change tells the thumbnails once, in the same frame, instead of their polling for it
+      onLookChange: () => { if (this.editor) this.editor.lookChanged(); },
       onFlip: (f, pan) => { const b = this.cur(); if (b.sound && !this.quietMode() && !this.meterRunning()) sound.play(f, this.soundNow(), pan); }   // the clack is off while the meter runs (0.11.2)
     }));
     this.ambient = new Ambient(this);   // the ring, the sky and the quality ladder (0.11.1)
@@ -650,11 +652,20 @@ export class App {
     f.width = b.W; f.height = b.H; f.getContext('2d').drawImage(this.canvas, 0, 0);
     f.style.transition = 'none'; f.style.opacity = '1'; void f.offsetWidth; f.style.transition = 'opacity 0.9s ease'; f.style.opacity = '0';
   }
-  // Load a look's face before it is drawn, and redraw once it is in (renderer [H]).
+  // Load a look's face before it is drawn, and redraw once it is in (renderer [H]). A look
+  // whose face the browser already has (DM Mono at first paint, or one loaded for an earlier
+  // look) is never rebuilt: only a face that arrives after it first drew its letters drops
+  // them, and only that face's looks. A face that never loads breaks the board for nothing, so
+  // a load that fails is silently ignored (the fallback face drew the letters).
   loadFace(id) {
     const T = THEMES[id]; if (!T || !document.fonts) return;
-    this.faces = this.faces || {}; const k = T.weight + ' ' + T.font; if (this.faces[k]) return; this.faces[k] = 1;
-    document.fonts.load(`${T.weight} 40px ${T.font}`).then(() => { this.board.refont(); resetStatic(); if (this.editor) this.editor.refreshThumbs(); }).catch(() => {});
+    const face = T.font, family = face.replace(/["']/g, ''), spec = `${T.weight} 40px ${face}`;
+    this.faces = this.faces || {}; const k = T.weight + ' ' + face;
+    if (this.faces[k]) return;   // asked for already: a load in flight (its .then refonts), or its glyphs are right
+    const loaded = () => { try { for (const f of document.fonts) if (f.family.replace(/["']/g, '') === family && f.status === 'loaded') return true; } catch { /* older browser */ } return false; };
+    if (loaded()) { this.faces[k] = 1; return; }   // already in and drawn in: nothing to drop
+    this.faces[k] = 1;
+    document.fonts.load(spec).then(() => { this.board.refont(face); resetStatic(face); if (this.editor) this.editor.refreshThumbs(); }).catch(() => {});
   }
   // The page showing (or being edited) may pick its own transition; else the board's.
   transitionNow() { if (this.isMeter()) return 'none'; const p = this.currentPage(), m = motionOf(this.lookNow()); return (p && p.tr) || (m && m.transition) || this.cur().transition; }

@@ -103,6 +103,50 @@ try {
   await ev(`(() => { const app = splitFlap; app.S.pageIdx = 2; app.S.pageStart = Date.now(); app.tick(); })()`); await sleep(1500);
   const looks = JSON.parse(await ev('JSON.stringify(splitFlap.board.A.looks)'));
   check('a playlist with Classic and Calm boards keeps both looks\' glyphs', looks.includes('black') && looks.some(x => /^L11-glass/.test(x)) && (await ev('splitFlap.board.A.m.size')) > 0, JSON.stringify(looks));
+  // 0.11.6: a look change is a clean generation of the cache, not a flush. A switch back to a
+  // look kept in the atlas hits the very canvases it had before, and a flip in flight is not
+  // cut short: it lands, in the new look, and never shows the old look's letter after landing.
+  // previewing holds the app's tick off the board's theme, so a look set here stays set.
+  await ev(`splitFlap.previewing = true`);
+  await ev(`(() => { const app = splitFlap; app.active = app.boards.findIndex(b => b.id === '${pl}'); app.S.pageIdx = 0; app.S.pageStart = Date.now(); app.tick(); })()`); await sleep(1200);
+  const kept = JSON.parse(await ev(`(async () => { const R = await import('./src/renderer.js'); const app = splitFlap, b = app.board, T = R.THEMES.black;
+    window.__glyphs = new Map(); for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') window.__glyphs.set(ch, b.A.get(ch, b.tw, b.th, T));
+    return JSON.stringify([b.W, b.H]); })()`));
+  await ev(`(() => { const app = splitFlap, d = app.dims(); const g = []; for (let r = 0; r < d.rows; r++) g.push('AAAAAAAAAA'.padEnd(d.cols, ' ').slice(0, d.cols)); app.board.setGrid(g, { instant: true }); })()`); await sleep(300);
+  await ev(`(() => { const app = splitFlap, d = app.dims(); const g = []; for (let r = 0; r < d.rows; r++) g.push('BBBBBBBBBB'.padEnd(d.cols, ' ').slice(0, d.cols)); app.board.setGrid(g); })()`); await sleep(120);
+  const flipping = await ev(`splitFlap.board.cells.flat().filter(c => c.a && c.a.kind === 'flip').length`);
+  await ev(`(async () => { const R = await import('./src/renderer.js'); const L = await import('./src/looks.js'); R.register(L.drawFor({ id: 'calm' }).theme); splitFlap.board.setOptions({ theme: L.drawFor({ id: 'calm' }).id }); })()`); await sleep(40);
+  const pinned = await ev(`JSON.stringify((() => { const a = splitFlap.board.cells.flat().find(c => c.a && c.a.kind === 'flip'); return a && a.a.look; })())`);
+  const stillTurning = await ev(`splitFlap.board.cells.flat().filter(c => c.a || c.q.length).length`);
+  check('a look change does not cut a flip short, and pins it to the look it began in', flipping > 0 && stillTurning >= flipping && pinned === '"black"', JSON.stringify({ flipping, stillTurning, pinned }));
+  const keptBlack = await ev(`[...splitFlap.board.A.m.keys()].filter(k => k.startsWith('black|')).length`);
+  check('a look change keeps the old look\'s glyphs in the atlas (no flush)', keptBlack > 0 && (await ev('splitFlap.board.A.looks.length')) >= 2, String(keptBlack));
+  await sleep(6000);
+  const landed = await ev(`JSON.stringify({ idle: splitFlap.board.isIdle(), theme: splitFlap.board.o.theme, cur: splitFlap.board.cells[0][0].cur, a: splitFlap.board.cells[0][0].a })`);
+  check('the flip lands, in the new look', JSON.parse(landed).idle && JSON.parse(landed).cur === 'B' && !JSON.parse(landed).a && /^L11-glass/.test(JSON.parse(landed).theme), landed);
+  await ev(`splitFlap.board.setOptions({ theme: 'black' })`); await sleep(200);
+  const sameGlyphs = await ev(`(async () => { const R = await import('./src/renderer.js'); const b = splitFlap.board, T = R.THEMES.black; let same = 0;
+    for (const [ch, cv] of window.__glyphs) if (b.A.get(ch, b.tw, b.th, T) === cv) same++; return same + '/' + window.__glyphs.size; })()`);
+  check('coming back to a kept look hits its own glyph canvases: nothing is regenerated', /^(\d+)\/\1$/.test(sameGlyphs) && +sameGlyphs.split('/')[0] > 0, sameGlyphs);
+  await ev(`splitFlap.previewing = false; splitFlap.tick(true)`); await sleep(600);
+  // a board's own look changed from the sheet: its thumbnail on another level is drawn again
+  // in the new look, in the same frame; a board in another look is left alone
+  await ev(`if (!splitFlap.S.editing) splitFlap.toggleEdit()`); await sleep(500);
+  await ev(`splitFlap.editor.go({ sec: 'my', lv: 'list' })`); await sleep(1200);
+  const bpKey = await ev(`String([...document.querySelectorAll('canvas[data-thumb]')].map(c => c.dataset.thumb).find(k => k.startsWith('bp-')))`);
+  const th0 = JSON.parse(await ev(`(() => { const c = document.querySelector('canvas[data-thumb="' + ${JSON.stringify(bpKey)} + '"]'); const d = c.getContext('2d').getImageData(1, 1, 1, 1).data; return JSON.stringify({ theme: c.dataset.theme, px: [d[0], d[1], d[2]] }); })()`));
+  await ev(`(() => { const app = splitFlap, id = ${JSON.stringify(String(bpKey).slice(3))}; app.setBoardLook(id, { id: 'calm' }); app.saveMy(); app.refresh(); })()`); await sleep(200);
+  const th1 = JSON.parse(await ev(`(() => { const c = document.querySelector('canvas[data-thumb="' + ${JSON.stringify(bpKey)} + '"]'); const d = c.getContext('2d').getImageData(1, 1, 1, 1).data; return JSON.stringify({ theme: c.dataset.theme, px: [d[0], d[1], d[2]] }); })()`));
+  check('a board\'s changed look repaints its thumbnail in the new look, in the same frame', /^L11-glass/.test(th1.theme) && th1.px.join() !== th0.px.join(), JSON.stringify([th0, th1]));
+  // its siblings that were Classic stay Classic, drawn in the very look they were: a switch of
+  // one board's look does not repaint the others
+  const siblingsBefore = await ev(`JSON.stringify([...document.querySelectorAll('canvas[data-thumb]')].filter(c => /^bp-/.test(c.dataset.thumb) && c.dataset.thumb !== ${JSON.stringify(bpKey)}).map(c => c.dataset.theme || ''))`);
+  await ev(`(() => { const app = splitFlap, id = ${JSON.stringify(String(bpKey).slice(3))}; app.setBoardLook(id, { id: 'calm' }); app.saveMy(); app.refresh(); })()`); await sleep(200);
+  const siblingsAfter = await ev(`JSON.stringify([...document.querySelectorAll('canvas[data-thumb]')].filter(c => /^bp-/.test(c.dataset.thumb) && c.dataset.thumb !== ${JSON.stringify(bpKey)}).map(c => c.dataset.theme || ''))`);
+  check('the other boards\' thumbnails stay as they were, not repainted', siblingsBefore === siblingsAfter, siblingsAfter);
+  await ev(`(() => { const app = splitFlap, id = ${JSON.stringify(String(bpKey).slice(3))}; app.setBoardLook(id, { id: 'default' }); app.saveMy(); app.refresh(); })()`); await sleep(200);
+  // back to the state the rest of the suite expects: the editor as it was, the app ticking
+  await ev(`if (splitFlap.S.editing) splitFlap.toggleEdit()`); await sleep(300);
   // a Classic to Calm turn: the old frame lies over the board and fades, never off the screen (review 1)
   await ev(`(() => { const app = splitFlap; app.S.pageIdx = 0; app.S.pageStart = Date.now(); app.tick(); })()`); await sleep(1500);
   const fade = JSON.parse(await ev(`(async () => { const app = splitFlap; app.S.pageIdx = 1; app.S.pageStart = Date.now(); app.tick(); await new Promise(r => setTimeout(r, 200));

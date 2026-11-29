@@ -6,8 +6,10 @@
 // Changes from the handoff, each deliberate:
 //   - the drum comes from charset.js (Nordic letters and $ are real flaps)
 //   - a third speed, 'authentic', rolls the whole drum with no step cap
-//   - the glyph atlas is cleared on resize and theme change (its keys include the
-//     tile size, so a long-running kiosk that resized would otherwise grow forever)
+//   - the glyph atlas is keyed by look and by tile size, and holds the last few looks (0.11.6):
+//     a look change never clears it, only lets the new look in and the least recently used
+//     out; a resize only stops the old size's keys being asked for. A long-running kiosk that
+//     resized stays bounded by the look count and the entry cap, never by a flush.
 //   - a frame budget: if animation frames run long, the canvas drops to 1x density
 //   - from the editor handoff (design/editor/flap-renderer.js): the zone highlight and
 //     renderStatic, which draws one still frame of any grid for thumbnails and images
@@ -16,12 +18,15 @@
 // by one, marked with their letters. fillGrid, the animated regrid and roll() stay as 0.10's.
 //   [B] lit letters, glass sheen and rim, baked into the atlas
 //   [C] a translucent flap is solid while it moves; opaque materials draw as 0.10, exactly
-//   [D] the atlas keeps the last four looks; a look change no longer clears it
+//   [D] the atlas keeps the last four looks; a look change no longer clears it. 0.11.6: a
+//       fold in flight keeps the look it began in (its a.look) and lands in the look on now;
+//       setOptions tells an onLookChange once, so thumbnails follow in the same frame
 //   [E] onLayout: the board's rectangle after every refit, for the plate under it
 //   [F] two transitions, ripple and shimmer
 //   [G] the canvas always has alpha; the room wall is painted only when a look has one
-//   [H] refont(), once a look's face has loaded
-//   [I] renderStatic takes a theme object and a wall to draw on
+//   [H] refont(face), once a look's face has loaded: only the looks drawn in that face are
+//       dropped, and a face the browser already had never triggers it (app.loadFace)
+//   [I] renderStatic takes a theme object and a wall to draw on; it clears its box first
 
 import { CHIPS, DRUM, HALVES, cellChar, drumPath, isDim, baseChar } from './charset.js';
 
@@ -192,23 +197,44 @@ function paintFace(ctx, ch, x, y, w, h, T) {
   ctx.restore();
 }
 
+// [D] A glyph's key names the look as well as the letter and the device size, so a look
+// change never has to throw the atlas away: the new look's glyphs enter as they are needed,
+// and only the least recently used look beyond `keep` is evicted (with every glyph of it).
+export const atlasKey = (T, ch, w, h) => T.id + '|' + ch + '|' + w + 'x' + h;
+// Move `id` to the most-recent end of `looks` (in place) and return the look evicted to keep
+// at most `keep` of them, or null. A hit counts as a use, so going back to a retained look
+// keeps it, rather than letting a later switch evict it.
+export function atlasTouch(looks, id, keep) {
+  if (looks[looks.length - 1] === id) return null;
+  const i = looks.indexOf(id); if (i >= 0) looks.splice(i, 1);
+  looks.push(id);
+  return looks.length > keep ? looks.shift() : null;
+}
 // [D] keyed by look; keeps the glyphs of the last `keep` looks, capped in entries.
 class Atlas {
   constructor(keep = 4, cap = 6000) { this.m = new Map(); this.looks = []; this.keep = keep; this.cap = cap; }
+  _dropKeys(id, prefix) { for (const key of this.m.keys()) if (key.startsWith(prefix)) this.m.delete(key); }
+  _drop(id) { this._dropKeys(id, id + '|'); this.looks = this.looks.filter(x => x !== id); }
   get(ch, w, h, T) {
-    const k = T.id + '|' + ch + '|' + w + 'x' + h;
+    const k = atlasKey(T, ch, w, h);
     let c = this.m.get(k);
-    if (!c) {
-      if (this.looks[this.looks.length - 1] !== T.id) {
-        this.looks = this.looks.filter(id => id !== T.id); this.looks.push(T.id);
-        if (this.looks.length > this.keep) { const gone = this.looks.shift(); for (const key of this.m.keys()) if (key.startsWith(gone + '|')) this.m.delete(key); }
-      }
-      if (this.m.size > this.cap) this.clear();
-      c = document.createElement('canvas'); c.width = w; c.height = h;
-      paintFace(c.getContext('2d'), ch, 0, 0, w, h, T); this.m.set(k, c);
-    }
+    if (c) { this._touch(T.id); return c; }   // a hit is a use: promote it before an eviction can reach it
+    this._touch(T.id);
+    if (this.m.size >= this.cap) this._evict();   // the oldest entries go first, never a whole generation
+    c = document.createElement('canvas'); c.width = w; c.height = h;
+    paintFace(c.getContext('2d'), ch, 0, 0, w, h, T); this.m.set(k, c);
     return c;
   }
+  _touch(id) { const gone = atlasTouch(this.looks, id, this.keep); if (gone) this._dropKeys(gone, gone + '|'); }
+  // Memory's last resort at the cap: drop the oldest keys (a Map keeps insertion order) down
+  // to a margin below it. Never a full clear, so the look on now is not thrown away along
+  // with the old.
+  _evict(n) {
+    const want = Math.max(0, (n || Math.floor(this.cap * 0.85)));
+    for (const key of this.m.keys()) { if (this.m.size <= want) break; this.m.delete(key); }
+  }
+  // Throw away one look's glyphs (its face arrived, or it was pruned), leaving the rest.
+  drop(id) { this._drop(id); }
   clear() { this.m.clear(); this.looks = []; }
 }
 
@@ -338,14 +364,32 @@ export class Board {
   }
   setOptions(o) {
     const regrid = (o.rows != null && o.rows !== this.o.rows) || (o.cols != null && o.cols !== this.o.cols);
-    const retheme = o.theme && o.theme !== this.o.theme;
+    const prevTheme = this.o.theme;
+    const retheme = o.theme && o.theme !== prevTheme;
     Object.assign(this.o, o);
+    // [D] A look change is a generation of the cache, not a flush of it: every flap that is
+    // already turning keeps the look it began in until it lands (its glyphs are still in the
+    // atlas), and everything after the landing is drawn in the new one. Queued flaps have
+    // not begun, so they turn in the new look. Nothing here touches a queue, a clock or a
+    // running fold.
+    if (retheme) for (const row of this.cells) for (const cell of row) {
+      const a = cell.a;
+      if (a && a.kind === 'flip' && !a.look && THEMES[prevTheme]) a.look = prevTheme;
+    }
     if (regrid) this._build();
     if (regrid || retheme) this.resize();
     if (this.target && regrid) this.setGrid(this.target);
+    // The fact of a look change, told once to whoever draws thumbnails, so they can follow
+    // it in the same frame rather than poll for it.
+    if (retheme && this.o.onLookChange) this.o.onLookChange({ from: prevTheme, to: this.o.theme });
   }
-  // [H] once a look's face has loaded: its glyphs are drawn again in it
-  refont() { this.A.clear(); this._sizeKey = null; this.resize(); this._full(); }
+  // [H] once a look's face has loaded: its glyphs (and every other look drawn with the same
+  // face) are drawn again in it. Only those looks are dropped; the rest of the atlas stays.
+  refont(face) {
+    if (!face) this.A.clear();
+    else for (const id in THEMES) if (THEMES[id].font === face) this.A.drop(id);
+    this._sizeKey = null; this.resize(); this._full();
+  }
   resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, this.o.maxDpr);
     const r = this.cv.getBoundingClientRect(); if (!r.width || !r.height) return;
@@ -353,9 +397,11 @@ export class Board {
     if (W < 1 || H < 1) return;   // a canvas a fraction of a pixel tall mid-layout: wait for the real size
     const key = W + 'x' + H + '|' + this.o.theme + '|' + this.o.rows + 'x' + this.o.cols;
     if (key === this._sizeKey) return;
-    const sized = this._dims !== W + 'x' + H;
     this.cv.width = W; this.cv.height = H; this.W = W; this.H = H; this._dims = W + 'x' + H;
-    if (sized) this.A.clear();   // [D] a size change clears the atlas; a look change keeps it
+    // [D] a new size no longer empties the atlas: every key carries its device size, so the
+    // glyphs of the old size simply stop being asked for, and the cap and the look count keep
+    // the atlas bounded. Coming back to a size (a look preview's gold bar going, say) hits
+    // the glyphs still kept instead of rebuilding them.
     this._layout(); this._paintBg(); this._full();
     this._sizeKey = key;   // only once painted, so a failed paint is tried again at the same size
     // [E] the board's rectangle in CSS px of the canvas box (k corrects for a scaled ancestor)
@@ -440,12 +486,17 @@ export class Board {
     ctx.drawImage(this.bg, x, y, tw, th, x, y, tw, th);
     const cell = this.cells[r][c], a = cell.a;
     if (!a) { ctx.drawImage(A.get(cell.cur, tw, th, T), x, y); return; }
+    // [D] a fold that began before a look change finishes in the look it began in, glyphs
+    // and all (its look's keys stay in the atlas for it); a fade, or a fold begun since, is
+    // in the look on now. The settle that follows a landing has no look of its own, so it
+    // lands, and stays, in the new look.
+    const FT = (a.look && THEMES[a.look]) || T;
     const t = Math.min(1, Math.max(0, (now - a.start) / a.dur));
     if (a.kind === 'fade') {
-      ctx.drawImage(A.get(a.from, tw, th, T), x, y); ctx.globalAlpha = t; ctx.drawImage(A.get(a.to, tw, th, T), x, y); ctx.globalAlpha = 1; return;
+      ctx.drawImage(A.get(a.from, tw, th, FT), x, y); ctx.globalAlpha = t; ctx.drawImage(A.get(a.to, tw, th, FT), x, y); ctx.globalAlpha = 1; return;
     }
-    if (a.kind === 'settle') { drawFold(ctx, A, x, y, tw, th, T, a.to, a.to, Math.PI - FOLD.settleAngle * Math.sin(Math.PI * t), a.to); return; }
-    drawFold(ctx, A, x, y, tw, th, T, a.from, a.to, thetaAt(t));
+    if (a.kind === 'settle') { drawFold(ctx, A, x, y, tw, th, FT, a.to, a.to, Math.PI - FOLD.settleAngle * Math.sin(Math.PI * t), a.to); return; }
+    drawFold(ctx, A, x, y, tw, th, FT, a.from, a.to, thetaAt(t));
   }
   // True when no flap is moving or queued.
   isIdle() { return this.cells.every(row => row.every(c => !c.a && !c.q.length)); }
@@ -528,6 +579,8 @@ export class Board {
         if (now - a.start >= a.dur) {
           if (a.kind === 'flip') {
             cell.cur = a.to;
+            // the fold is over: its look no longer pins anything, and the settle that
+            // follows (if any) is in the look on now, not the one the fold began in
             cell.a = a.final ? { kind: 'settle', from: a.to, to: a.to, start: now, dur: csp.settle } : null;
           } else { cell.cur = a.to; cell.a = null; }
           if (!cell.a && cell.q.length) cell.a = this._start(cell, now, csp);
@@ -572,10 +625,11 @@ export function renderStatic(canvas, o) {
   }
   if (canvas.width !== W) canvas.width = W;
   if (canvas.height !== H) canvas.height = H;
-  if (SHARED.m.size > 5000) SHARED.clear();
+  if (SHARED.m.size >= SHARED.cap) SHARED._evict();   // the oldest keys go, never the whole atlas
   const x = canvas.getContext('2d'), g = staticGeom(o.rows, o.cols, o.pad), G = GEOM;
   const h = Math.min(W / g.uw, H / g.uh), ox = (W - g.uw * h) / 2, oy = (H - g.uh * h) / 2;
-  if (bg) { x.clearRect(0, 0, W, H); paintWall(x, W, H, bg); x.fillStyle = T.frame; rr(x, ox, oy, g.uw * h, g.uh * h, h * Math.min(g.pad, T.frameRadius)); x.fill(); }
+  x.clearRect(0, 0, W, H);   // a thumbnail's own box: no old look may show through the gaps a narrower frame leaves
+  if (bg) { paintWall(x, W, H, bg); x.fillStyle = T.frame; rr(x, ox, oy, g.uw * h, g.uh * h, h * Math.min(g.pad, T.frameRadius)); x.fill(); }
   else { x.fillStyle = T.frame; x.fillRect(0, 0, W, H); }
   const bp = h * 0.08;
   x.fillStyle = T.housing; rr(x, ox + g.pad * h - bp, oy + g.pad * h - bp, (g.uw - 2 * g.pad) * h + 2 * bp, (g.uh - 2 * g.pad) * h + 2 * bp, h * 0.06); x.fill();
@@ -587,8 +641,12 @@ export function renderStatic(canvas, o) {
   }
   return { h, ox, oy };
 }
-// Clears the shared atlas once the web fonts arrive, so thumbnails drawn before then
-// (in the fallback face) are redrawn in DM Mono.
-export function resetStatic() { SHARED.clear(); }
+// Clears the shared atlas once the web fonts arrive, so thumbnails drawn before then (in the
+// fallback face) are redrawn in the look's face. `face` drops only the looks drawn in it;
+// with none it clears the lot (the older call).
+export function resetStatic(face) {
+  if (!face) { SHARED.clear(); return; }
+  for (const id in THEMES) if (THEMES[id].font === face) SHARED.drop(id);
+}
 
 export { DRUM };

@@ -288,6 +288,46 @@ test('faint to lit never turns the drum, busy or still', async () => {
   assert.equal(retargetFaint({ cur: 'C', q: [], a: null }, 'C', 5), false);
 });
 
+// ---------- the glyph atlas's look generations (renderer hunk [D]) ----------
+// The board and the static renderer keep a few looks' glyphs, keyed by look; a look change
+// lets the new look's keys in and evicts only the oldest look beyond the keep, never the
+// whole atlas. The bookkeeping is pure, so it is tested without a canvas.
+test('a glyph key names its look, its letter and its device size', async () => {
+  const { atlasKey } = await import('../src/renderer.js');
+  assert.equal(atlasKey({ id: 'black' }, 'A', 27, 40), 'black|A|27x40');
+  assert.notEqual(atlasKey({ id: 'black' }, 'A', 27, 40), atlasKey({ id: 'white' }, 'A', 27, 40));   // two looks never share a glyph
+  assert.notEqual(atlasKey({ id: 'black' }, 'A', 27, 40), atlasKey({ id: 'black' }, 'A', 30, 44));   // nor do two sizes
+});
+test('a look change touches the order and evicts only past the keep', async () => {
+  const { atlasTouch } = await import('../src/renderer.js');
+  const looks = ['black', 'white', 'solari'];
+  assert.equal(atlasTouch(looks, 'calm', 4), null);                 // four looks, a keep of four: all kept
+  assert.deepEqual(looks, ['black', 'white', 'solari', 'calm']);
+  assert.equal(atlasTouch(looks, 'paper', 4), 'black');             // the fifth look evicts the oldest, black
+  assert.deepEqual(looks, ['white', 'solari', 'calm', 'paper']);
+});
+test('the least recently used look goes; a hit promotes a retained look and nothing more', async () => {
+  const { atlasTouch } = await import('../src/renderer.js');
+  const looks = ['black', 'white', 'solari'];
+  // a look already kept, asked for again: it moves to the newest end, nothing is evicted
+  assert.equal(atlasTouch(looks, 'black', 3), null);
+  assert.deepEqual(looks, ['white', 'solari', 'black']);
+  // a new look over the keep of three evicts the oldest (white), not black, since black was just used
+  assert.equal(atlasTouch(looks, 'calm', 3), 'white');
+  assert.deepEqual(looks, ['solari', 'black', 'calm']);
+});
+test('coming back to a kept look does not evict it: a look, then another, then back', async () => {
+  const { atlasTouch } = await import('../src/renderer.js');
+  const looks = ['black'];
+  atlasTouch(looks, 'calm', 2);            // black, calm
+  assert.deepEqual(looks, ['black', 'calm']);
+  assert.equal(atlasTouch(looks, 'black', 2), null);   // back to black: a hit, no eviction
+  assert.deepEqual(looks, ['calm', 'black']);
+  // a third look evicts calm, the one not in use now
+  assert.equal(atlasTouch(looks, 'signal', 2), 'calm');
+  assert.deepEqual(looks, ['black', 'signal']);
+});
+
 test('a reload is made once per version, even if the page comes back old', async () => {
   const { shouldReload } = await import('../src/changelog.js');
   assert.equal(shouldReload('0.4', '0.4.1', ''), true);
