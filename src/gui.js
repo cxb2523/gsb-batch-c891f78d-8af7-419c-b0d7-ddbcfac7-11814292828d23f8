@@ -1684,8 +1684,13 @@ class GUI {
     });
     created.remove = attach(created.saved, "✕", "Delete the selected preset", () => {
       if (!selected()) return;
-      store.remove(selected());
-      refresh();
+      try {
+        store.remove(selected());
+        refresh();
+      } catch (e) {
+        console.warn("[guspira] could not delete preset:", e);
+        if (opts.onImportError) opts.onImportError(e);
+      }
     });
 
     const name = signal("");
@@ -1693,8 +1698,15 @@ class GUI {
     created.save = attach(created.name, opts.saveLabel || "Save", "Save the current values", () => {
       const key = name().trim();
       if (!key) return;
-      store.save(key);
-      refresh(key);
+      try {
+        store.save(key);
+        refresh(key);
+      } catch (e) {
+        // A full or blocked localStorage rolls the store back and rethrows; say so instead
+        // of leaving an uncaught error from the click.
+        console.warn("[guspira] could not save preset:", e);
+        if (opts.onImportError) opts.onImportError(e);
+      }
     });
 
     // A malformed file rejects; without the catch that surfaces as an unhandled rejection

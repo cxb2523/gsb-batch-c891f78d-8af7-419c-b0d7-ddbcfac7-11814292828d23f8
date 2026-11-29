@@ -150,6 +150,22 @@ export function createParams(defaults, options = {}) {
     return applied;
   };
 
+  // A dry run of apply(): same schema check, no signal is ever touched. Returns the keys an
+  // import would take and, separately, every key it would have to drop (unknown or wrong
+  // type), so an all-or-nothing import can decide before changing anything.
+  const validate = (values) => {
+    const accepted = [];
+    const rejected = [];
+    if (!values || typeof values !== "object" || Array.isArray(values)) {
+      return { ok: false, accepted, rejected };
+    }
+    for (const [key, value] of Object.entries(values)) {
+      if (key in params && fits(value, defaults[key])) accepted.push(key);
+      else rejected.push(key);
+    }
+    return { ok: true, accepted, rejected };
+  };
+
   // Resets everything by default, transient keys included — "reset to defaults" that
   // leaves some values behind is the more surprising reading. Pass a subset to narrow it.
   const reset = (subset = keys) => {
@@ -159,6 +175,10 @@ export function createParams(defaults, options = {}) {
   const atDefault = (key) => String(params[key].target()) === String(defaults[key]);
 
   let timer = null;
+  // Whether the store may still write its storage key. $clear() and $stop() close the store:
+  // after either one, a flush (including one a preset store asks for) and any debounced write
+  // still scheduled are no-ops, so the cleared save cannot come back.
+  let persisting = !!storageKey;
   let flush = () => {};
   let stop = () => {};
 
@@ -167,6 +187,7 @@ export function createParams(defaults, options = {}) {
     flush = () => {
       clearTimeout(timer);
       timer = null;
+      if (!persisting) return;
       writeStorage(storageKey, snapshot(persisted.filter((key) => !atDefault(key))));
     };
 
@@ -178,6 +199,7 @@ export function createParams(defaults, options = {}) {
     // The write itself is debounced on top of that: dragging a slider would otherwise hit
     // localStorage synchronously on every step, which is a visible hitch.
     const schedulePersist = () => {
+      if (!persisting) return;
       clearTimeout(timer);
       timer = setTimeout(flush, delay);
     };
@@ -197,12 +219,13 @@ export function createParams(defaults, options = {}) {
     // still waiting is forced out here rather than lost. Guarded so the module still works
     // where there is no window to listen on.
     const onHide = () => {
-      if (timer !== null) flush();
+      if (timer !== null && persisting) flush();
     };
     const canListen = typeof addEventListener === "function";
     if (canListen) addEventListener("pagehide", onHide);
 
     stop = () => {
+      persisting = false;
       clearTimeout(timer);
       timer = null;
       stops.forEach((s) => s());
@@ -216,6 +239,7 @@ export function createParams(defaults, options = {}) {
     $persisted: persisted,
     $snapshot: snapshot,
     $apply: apply,
+    $validate: validate,
     $reset: reset,
     $flush: flush,
     $stop: stop,
@@ -225,8 +249,10 @@ export function createParams(defaults, options = {}) {
         if (params[key].target !== params[key]) params[key].duration = ms;
       }
     },
-    // Drops the save and any write still waiting, so a reload comes back to the defaults.
+    // Drops the save and any write still waiting, and closes the store, so a reload — or a
+    // later edit — comes back to the defaults rather than repopulating the removed key.
     $clear: () => {
+      persisting = false;
       clearTimeout(timer);
       timer = null;
       if (storageKey) {

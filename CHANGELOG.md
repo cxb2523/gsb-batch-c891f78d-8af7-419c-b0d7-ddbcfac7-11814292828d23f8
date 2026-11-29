@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `params.$validate(values)` dry-runs an apply, reporting the keys an object would take and
+  the ones it would drop without writing anything.
+- `PresetImportError` (with a `rejected` key list) and `presets.importText(text)`, the
+  node-usable core of `importFile`.
+
+### Changed
+
+- Every preset write — `save`, `remove`, and a named `{ name, params }` import — first forces
+  the parameter store's pending debounced write to disk, so a preset is never stored beside
+  stale parameter values and the two stores can safely share a storage key.
+- A preset write that fails (a full or blocked `localStorage`) rolls the in-memory preset bag
+  back to its previous state and rethrows, instead of leaving memory and storage out of sync.
+- Importing a file is all-or-nothing: the whole payload is validated before any parameter is
+  touched. A bad key rejects with the list of rejected keys and changes nothing, rather than
+  applying the good keys around it.
+- A named import stores the full current snapshot under its name, so `current()` and the
+  saved preset describe exactly the same state; keys the file doesn't mention keep their
+  current values.
+
+### Fixed
+
+- After `params.$clear()` or `params.$stop()`, preset operations can no longer make the
+  parameter store write — the cleared storage key cannot be resurrected by a later preset
+  save, and a debounced write still waiting stays gone.
+
 ## 0.2.1
 
 ### Changed

@@ -810,6 +810,7 @@ parameters:
 | --- | --- |
 | `params.$snapshot()` | plain object of the current values |
 | `params.$apply(values)` | write a batch of values, skipping unknown keys and wrong types |
+| `params.$validate(values)` | dry-run of `$apply`: the keys it would take and the ones it would drop, changing nothing |
 | `params.$reset()` | back to defaults — every key, `exclude`d ones included |
 | `params.$toQuery()` | query string of everything that differs from defaults |
 | `params.$ease(ms)` | retime every parameter that travels |
@@ -818,7 +819,10 @@ parameters:
 | `params.$clear()` | remove the stored save, and any write still waiting |
 
 Writes are debounced and flushed on `pagehide`, so dragging a slider doesn't hammer
-`localStorage` and closing the tab doesn't lose the last change.
+`localStorage` and closing the tab doesn't lose the last change. A preset store shares this
+lifecycle: every preset write calls `$flush()` first, so the freshest parameters are always
+on disk before the preset is. After `$stop()` or `$clear()` the store is closed — its flush
+becomes a no-op, so not even a preset save can write the storage key again.
 
 Only what differs from the defaults is stored, and nothing is written until something changes.
 A default you change later therefore reaches everyone who never moved that control, and
@@ -857,6 +861,18 @@ From code, `presets.exportFile(name)` writes the saved preset of that name, or t
 state when there is none, and `presets.exportFile(name, values)` writes exactly what it is given.
 The same two pieces are available on their own — `addButtons` for a row of buttons, and the
 `gui-compact` class for a field with a button next to it.
+
+`save`, `remove` and a named import all write through one path: the parameter store's pending
+write is flushed first, then the preset bag is written. If that storage write throws — a full
+quota or a blocked `localStorage` — the bag is rolled back to what it held before and the call
+rethrows, so memory and storage never disagree about which presets exist.
+
+An import takes a bare snapshot or a `{ name, params }` wrapper. It is validated before
+anything is applied: a file containing one wrong-typed or unknown key rejects with a
+`PresetImportError` whose `rejected` lists the offending keys, and no parameter changes. A
+valid partial object merges over the current values — keys it doesn't mention stay put — and a
+named wrapper additionally saves the full resulting snapshot under its name, so `current()`
+matches it exactly. The same entry point works on a string with `presets.importText(text)`.
 
 ## Keyboard
 

@@ -36,6 +36,8 @@ export interface ParamHelpers<T> {
   $snapshot(subset?: readonly Keys<T>[]): Partial<T>;
   /** Writes what fits the schema in one batch and returns the keys it took. */
   $apply(values: object | null | undefined): string[];
+  /** Dry run of `$apply`: the keys an object would take and the ones it would drop, changing nothing. */
+  $validate(values: unknown): { ok: boolean; accepted: string[]; rejected: string[] };
   $reset(subset?: readonly Keys<T>[]): void;
   /** Forces the storage write. */
   $flush(): void;

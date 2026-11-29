@@ -738,6 +738,74 @@
       store.remove("mine");
       check("delete removes it", !store.userNames().includes("mine"));
 
+      // --- preset writes flush the parameter store first --------------------------------
+      {
+        localStorage.removeItem("t-flush-params");
+        localStorage.removeItem("t-flush-presets");
+        const p = createParams({ a: 1, b: 2 }, { storageKey: "t-flush-params", delay: 60000 });
+        const ps = createPresetStore(p, { storageKey: "t-flush-presets" });
+        p.a.set(42); // queued behind the long debounce
+        check("nothing is on disk before the preset write", localStorage.getItem("t-flush-params") === null);
+        ps.save("snap");
+        const paramsOnDisk = JSON.parse(localStorage.getItem("t-flush-params"));
+        check("a preset save forces the pending parameter write out first",
+          paramsOnDisk.a === 42, JSON.stringify(paramsOnDisk));
+        check("…and the preset itself is written with those fresh values",
+          JSON.parse(localStorage.getItem("t-flush-presets")).snap.a === 42);
+
+        // after $stop, preset operations must never make the parameter store write again
+        p.$stop();
+        localStorage.removeItem("t-flush-params");
+        p.a.set(7);
+        ps.save("after-stop");
+        ps.remove("after-stop");
+        check("after $stop no preset operation writes the parameter key",
+          localStorage.getItem("t-flush-params") === null,
+          String(localStorage.getItem("t-flush-params")));
+      }
+
+      // --- $clear closes the parameter store even against a later preset save ------------
+      {
+        localStorage.removeItem("t-clear-params");
+        const p = createParams({ a: 1 }, { storageKey: "t-clear-params", delay: 60000 });
+        const ps = createPresetStore(p, { storageKey: "t-clear-presets" });
+        p.a.set(9);
+        p.$flush();
+        check("the flush landed", JSON.parse(localStorage.getItem("t-clear-params")).a === 9);
+        p.$clear();
+        check("$clear removed the save", localStorage.getItem("t-clear-params") === null);
+        p.a.set(10);
+        ps.save("post-clear");
+        check("a preset save after $clear cannot resurrect the parameter key",
+          localStorage.getItem("t-clear-params") === null,
+          String(localStorage.getItem("t-clear-params")));
+        check("…while the preset still saves",
+          "post-clear" in JSON.parse(localStorage.getItem("t-clear-presets")));
+        p.$stop();
+      }
+
+      // --- a storage failure rolls a preset save back ------------------------------------
+      {
+        const p = createParams({ a: 1 }, { storageKey: "t-fail-params" });
+        const ps = createPresetStore(p, { storageKey: "t-fail-presets" });
+        ps.save("stable");
+        const realSetItem = localStorage.setItem.bind(localStorage);
+        localStorage.setItem = () => { throw new Error("quota exceeded"); };
+        let saveThrew = false;
+        try {
+          ps.save("half");
+        } catch {
+          saveThrew = true;
+        }
+        localStorage.setItem = realSetItem;
+        check("a failing preset save throws", saveThrew);
+        check("…and leaves no half-saved preset in memory",
+          ps.userNames().join() === "stable", ps.userNames().join());
+        check("…so memory and disk still agree",
+          Object.keys(JSON.parse(localStorage.getItem("t-fail-presets"))).join() === "stable");
+        p.$stop();
+      }
+
       // --- regressions ------------------------------------------------------------------
 
       // steps that are not powers of ten must keep their own grid (0.05 used to snap to 0.1)
@@ -972,8 +1040,9 @@
       // The most breakable path in the library: it crosses Blob, an <a download>, FileReader
       // and JSON.parse, and none of that is reachable from the node suites.
       {
+        localStorage.removeItem("t-import-presets");
         const fileParams = createParams({ amount: 0.5, tint: "#ff8a3d", mode: "a" });
-        const fileStore = createPresetStore(fileParams, { builtin: {} });
+        const fileStore = createPresetStore(fileParams, { builtin: {}, storageKey: "t-import-presets" });
 
         // exportFile hands a Blob to URL.createObjectURL and clicks a link; stub the two so
         // the download is captured instead of attempted.
@@ -1020,6 +1089,13 @@
         check("a { name, params } file works too", fileParams.amount() === 0.75, String(fileParams.amount()));
         check("…and is remembered under its name", fileStore.userNames().includes("wrapped"),
           fileStore.userNames().join(","));
+        const wrappedPreset = JSON.parse(localStorage.getItem("t-import-presets")).wrapped;
+        check("…the named preset holds the FULL snapshot, not only the imported keys",
+          "tint" in wrappedPreset && "mode" in wrappedPreset && wrappedPreset.amount === 0.75,
+          JSON.stringify(wrappedPreset));
+        check("…current matches the snapshot behind that name",
+          fileStore.current() === "wrapped" &&
+            JSON.stringify(fileStore.snapshot()) === JSON.stringify(wrappedPreset));
 
         // a store whose own parameters are called `name` and `params` is not a wrapper
         {
@@ -1036,6 +1112,37 @@
         await fileStore.importFile(new File(["{ not json"], "bad.json")).catch(() => (rejected = true));
         check("a malformed file rejects", rejected);
         check("…leaving the values alone", fileParams.amount() === 0.75, String(fileParams.amount()));
+
+        // an import with one bad key is all-or-nothing: the good key beside it is not applied
+        const goodBefore = { ...fileStore.snapshot() };
+        let badImport = null;
+        try {
+          await fileStore.importFile(new File(
+            [JSON.stringify({ amount: 0.1, tint: "not-a-colour" })],
+            "mixed.json"
+          ));
+        } catch (e) {
+          badImport = e;
+        }
+        check("a wrong-typed import rejects with the rejected key listed",
+          !!badImport && badImport.rejected.join() === "tint",
+          badImport ? badImport.rejected.join() : "(no error)");
+        check("…and applies nothing, not even the good keys",
+          JSON.stringify(fileStore.snapshot()) === JSON.stringify(goodBefore));
+        check("…and saves no preset", fileStore.userNames().join() === "wrapped", fileStore.userNames().join());
+
+        // a partial, fully valid import merges over the current values
+        fileParams.mode.set("c");
+        const partial = await fileStore.importFile(new File(
+          [JSON.stringify({ tint: "#00ff00" })],
+          "partial.json"
+        ));
+        check("a partial import applies only its keys",
+          partial.join() === "tint" && fileParams.tint() === "#00ff00");
+        check("…leaving every unmentioned key alone",
+          fileParams.amount() === 0.75 && fileParams.mode() === "c",
+          `${fileParams.amount()} ${fileParams.mode()}`);
+        check("…and marks the state custom", fileStore.current() === "custom");
       }
 
       // --- names, ranges and what a field shows -------------------------------------------
