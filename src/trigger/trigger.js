@@ -1,4 +1,5 @@
 import { pause, playOnce, play, toggleplay, timecodeEnd } from '../mediatag/actions.js';
+import { switchControllerTo } from '../cpu_controller.class.js';
 
 import fine_nav from './fine_nav.js';
 import hash_order from './hash_order.js';
@@ -24,6 +25,8 @@ export const trigger = {
 
 	// @private   Needed for tests
 	_end : () => timecodeEnd,
+	// @private   Needed for tests : drive a controller takeover without playback
+	switchControllerTo,
 
 };
 

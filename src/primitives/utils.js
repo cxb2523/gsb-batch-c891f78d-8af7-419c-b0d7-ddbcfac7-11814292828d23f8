@@ -34,7 +34,7 @@ export function querySelectorDo(selector, callback, subtree=document) {
  * @public via document.CPU.findCPU
  *
  * @param      {Element}  child   The child
- * @return     {CPU_element_api}       Element.CPU
+ * @return     {CPU_element_api|undefined}       Element.CPU, undefined when detached
  */
 export function findCPU(child) {
 	if ([CpuAudioTagName, CpuControllerTagName].includes(child.tagName)) {
@@ -46,6 +46,9 @@ export function findCPU(child) {
 		return closest_cpuaudio.CPU;
 	}
 
-	return child.getRootNode().host.CPU;
+	// a detached node (e.g. an audiotag whose <cpu-audio> was removed but which
+	// still fires media events) has no shadow host : return undefined instead of
+	// throwing on a missing .host
+	return child.getRootNode().host?.CPU;
 }
 

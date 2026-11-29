@@ -15,6 +15,7 @@ import show from './show.js';
 import planes from './planes.js';
 import planes_draw from './planes_draw.js';
 import planes_focus from './planes_focus.js';
+import mirror from './mirror.js';
 
 
 /**
@@ -49,6 +50,7 @@ export function	constructor(element) {
 		...planes,
 		...planes_draw,
 		...planes_focus,
+		...mirror,
 
 		// Passthru there only for testing purposes.
 		translateVTT, 

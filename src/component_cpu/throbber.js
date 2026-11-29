@@ -1,6 +1,6 @@
 import { secondsInColonTime, secondsInTime } from '../primitives/convert.js';
 
-import { isAudiotagStreamed, uncertainDuration } from '../mediatag/time.js';
+import { isAudiotagStreamed, uncertainDuration, audiotagDuration } from '../mediatag/time.js';
 import { audiotagPreloadMetadata } from '../mediatag/extension.js';
 
 import { hover } from '../trigger/throbber.js';
@@ -18,7 +18,12 @@ export const throbber = {
 	 * @param      {number|null|undefined|boolean}	seconds_end     Ends position in seconds, do not apply if NaN
 	 */
 	positionTimeElement: function(element, seconds_begin = null, seconds_end = null) {
-		const { duration } = this.audiotag;
+		if (!this.audiotag) {
+			return;
+		}
+		// fall back to a manually declared data-duration while the media's own
+		// duration is still Infinity/NaN/0, but never paint against an unusable one
+		const duration = audiotagDuration(this.audiotag);
 
 		if (uncertainDuration(duration)) {
 			// duration still unkown ! We will need to redraw later the tracks

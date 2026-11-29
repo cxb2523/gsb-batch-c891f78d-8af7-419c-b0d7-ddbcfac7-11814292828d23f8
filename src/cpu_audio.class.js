@@ -14,6 +14,10 @@ import {removeOfPlaylists, rePointsPlaylist} from './build_playlist.js';
  */
 function modifiedAudio([{target}]) {
 	const elCPU = findCPU(target);
+	if (!elCPU) {
+		// the <cpu-audio> holding this audiotag was removed : nothing to refresh
+		return;
+	}
 
 	// in case <track> changed/removed
 	build_chapters(elCPU);

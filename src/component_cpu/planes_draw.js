@@ -79,10 +79,6 @@ export const planes_draw = {
 			assignEventsOnPlanes(plane_panel);
 		}
 
-		if ( (!this.isController) && (this.mirroredInController()) ) {
-			document.CPU.globalController.drawPlane(planeName);
-		}
-
 	},
 
 		/**
@@ -152,10 +148,6 @@ export const planes_draw = {
 			elementPointTrack,
 			elementPointPanel,
 		});
-
-		if ( (!this.isController) && (this.mirroredInController()) ) {
-			document.CPU.globalController.drawPoint(planeName, pointName);
-		}
 	},
 
 	/**
@@ -165,6 +157,15 @@ export const planes_draw = {
 	 * @param      {string}  planeName  The plane name
 	 */
 	refreshPlane: function(planeName) {
+		if (this.isController) {
+			// pure mirror : do not reorder the audiotag's points object, only
+			// redraw the DOM in start-ascending order
+			for (const pointName of this.mirroredPointNamesSorted(planeName)) {
+				this.drawPoint(planeName, pointName);
+			}
+			this.mirrorPanelReorder(planeName);
+			return;
+		}
 		this.planeSort(planeName);
 		for (const pointName of this.planePointNames(planeName)) {
 			this.drawPoint(planeName, pointName);
@@ -177,14 +178,25 @@ export const planes_draw = {
 	 * @public
 	 */
 	redrawAllPlanes: function() {
+		if (this.isController) {
+			// the controller rebuilds its DOM strictly from the attached
+			// audiotag's data (plus its own private planes); nothing is written
+			// back and no previous player's plane/point can survive
+			this.syncMirroredPlanes();
+			this.repositionMirroredTracks();
+			// due to a Chrome glitch on chapters panel in cpu-controller while changing playing cpu-audio, we have to refresh a cuechange_event
+			cuechange_event(this);
+			return;
+		}
+
 		undrawAllPlanes(this.container);
 
-		for (const planeName of Object.keys({...this._planes, ...this.audiotag._CPU_planes})) {
+		for (const planeName of Object.keys({...this._planes, ...(this.audiotag?._CPU_planes ?? {})})) {
 			this.drawPlane(planeName);
 			this.refreshPlane(planeName);
 		}
 
-		// due to a Chrome glitch on chapters panel in cpu-controller while changing playing cpu-audio, we have to refresh a cuechange_event 
+		// due to a Chrome glitch on chapters panel in cpu-controller while changing playing cpu-audio, we have to refresh a cuechange_event
 		cuechange_event(this);
 	},
 

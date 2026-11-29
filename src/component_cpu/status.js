@@ -132,6 +132,12 @@ export const status = {
 		addIdToAudiotag(audiotag);
 		this.completeTemplate();
 
+		// the duration events belong to the currently attached audiotag : rebind
+		// them so a detached player can never repaint this interface, and so a
+		// newly attached (possibly already loaded) audiotag repositions its points
+		this.attachDurationListeners?.();
+		this.repositionTracks();
+
 		// throw simplified event
 		update({target : audiotag});
 	},

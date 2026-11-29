@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="utf-8">
+	<title>cpu-audio controller mirror tests</title>
+	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+	<link rel="stylesheet" href="../node_modules/qunit/qunit/qunit.css">
+	<style>
+		#qunit {position : relative !important ;}
+	</style>
+	<script>
+		// needed to avoid a unwanted hot start
+		window.localStorage.clear();
+	</script>
+
+	<script src="../build/cpu-audio.js"></script>
+</head>
+<body>
+
+	<p>
+		Mirroring contract between <code>&lt;cpu-audio&gt;</code> (source of truth,
+		<code>audiotag._CPU_planes</code>) and the global
+		<code>&lt;cpu-controller&gt;</code> (pure DOM mirror).
+	</p>
+
+	<cpu-controller id="global-controller">
+	</cpu-controller>
+
+	<p>
+		<button type="button" id="get_focus">
+			To launch the tests, <strong>please click on this button</strong>.
+		</button>
+	</p>
+
+	<div id="playground"></div>
+
+	<div id="qunit"></div>
+	<div id="qunit-fixture"></div>
+	<script src="../node_modules/qunit/qunit/qunit.js"></script>
+	<script src="./tests-mirror.js"></script>
+</body>
+</html>

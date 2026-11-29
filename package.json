@@ -9,7 +9,10 @@
   },
   "scripts": {
     "build": "./make.sh --clean --all-themes --test --index",
-    "test": "./make.sh --test"
+    "test": "./make.sh --test",
+    "build:local": "node tools/build-insert-template.cjs && npx cleancss -o tmp/global.default.css src/themes/default/global.css && npx cleancss -o tmp/scoped.default.css src/themes/default/scoped.css && npx html-minifier --collapse-whitespace --remove-comments --remove-optional-tags --remove-redundant-attributes --remove-script-type-attributes --remove-tag-whitespace src/themes/default/template.html -o tmp/template.default.html && node tools/build-insert-template.cjs && npx webpack --config webpack.config.js --mode development --target es2020 --entry ./src/index.js --output-path ./build --output-filename cpu-audio.js --devtool source-map",
+    "test:assets": "node tools/make-blank-mp3.cjs",
+    "test:mirror": "node tools/run-qunit.cjs tests/tests-mirror.html"
   },
   "repository": {
     "type": "git",

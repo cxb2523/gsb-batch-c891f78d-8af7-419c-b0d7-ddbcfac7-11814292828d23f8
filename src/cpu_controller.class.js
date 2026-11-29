@@ -5,7 +5,7 @@ import { warn, info } from './primitives/console.js';
 // generated during ./make.sh for each theme
 import { template } from '../tmp/insert_template.js';
 
-import { removeOfPlaylists, buildPlaylist, rePointsPlaylist } from './build_playlist.js';
+import { removeOfPlaylists, buildPlaylist, rePointsPlaylist, plane_playlist } from './build_playlist.js';
 
 import constructor from './component_cpu/constructor.js';
 
@@ -31,10 +31,22 @@ export function switchControllerTo(audiotag) {
 			previous_audiotag.remove();
 		}
 
+		// The controller only mirrors data. Drop every component-private plane
+		// accumulated for the previous audiotag (borders, …) so nothing of the
+		// previous player is carried over. The playlist plane itself is rebuilt
+		// just below from the current playlist state.
+		for (const planeName of Object.keys(globalController._planes)) {
+			if (planeName !== plane_playlist) {
+				delete globalController._planes[planeName];
+			}
+		}
+
 		const wasFocused = globalController.focusedId();
 		globalController.attachAudiotagToInterface(audiotag);
 		// globalController.audiotag = audiotag; unuseful : done upper
 		globalController.showMain();
+		// full re-sync : wipes the old annotation DOM and rebuilds strictly from
+		// the new audiotag's audiotag._CPU_planes (no write-back, no leftovers)
 		globalController.redrawAllPlanes();
 		globalController.setMode(); 	// to switch back the display between streamed/not-str medias
 		buildPlaylist(wasFocused);
@@ -48,6 +60,9 @@ export function switchControllerTo(audiotag) {
  */
 function modifiedController([{target}]) {
 	const elCPU = findCPU(target);
+	if (!elCPU) {
+		return;
+	}
 	const component = elCPU.element;
 	const audio_element = component.querySelector(media_tagname);
 	const globalController = document.CPU.globalController;

@@ -22,10 +22,12 @@ export const planes = {
 	 * @return     {Array(string)}        array of planeNames
 	 */
 	planeNames : function() {
-		// TODO : we need a way to order them, see #123 https://github.com/dascritch/cpu-audio/issues/123
-		// BUG we may have duplicates, it can happens even with protections in addPlane() 
-		// BUG will crash if no audiotag
-		return Object.keys(this._planes).concat(Object.keys(this.audiotag?._CPU_planes ?? {}));
+		// component-private planes first, then audiotag planes, deduplicated so
+		// the same name can never appear twice (it used to duplicate on re-sync)
+		return Object.keys({
+			...(this.audiotag?._CPU_planes ?? {}),
+			...this._planes,
+		});
 	},
 
 	/**
@@ -110,10 +112,19 @@ export const planes = {
 			}
 			this.audiotag._CPU_planes = this.audiotag._CPU_planes ?? {};
 			this.audiotag._CPU_planes[planeName] = planeData;
+			// draw the player's own plane now ; the controller (if any) is synced
+			// explicitly below as a pure mirror
+			this.drawPlane(planeName);
 		} else {
 			this._planes[planeName] = planeData;
+			this.drawPlane(planeName);
 		}
-		this.drawPlane(planeName);
+
+		if ( (!planeData._comp) && (!this.isController) && (this.mirroredInController()) ) {
+			// new player plane : create its (empty for now) track and panel on the
+			// controller, points arrive through addPoint/bulkPoints mirrors
+			document.CPU.globalController.mirrorPlane(planeName);
+		}
 		return true;
 	},
 
@@ -130,15 +141,16 @@ export const planes = {
 			return false;
 		}
 
+		if ( (!this.isController) && (this.mirroredInController()) ) {
+			// drop the mirrored track and panel before the source data goes,
+			// and only for this plane
+			document.CPU.globalController.mirrorRemovePlane(planeName);
+		}
+
 		delete (this._planes[planeName] ? this._planes : this.audiotag._CPU_planes)[planeName];
 
 		this.planeTrack(planeName)?.remove();
 		this.planePanel(planeName)?.remove();
-
-		if ( (!this.isController) && (this.mirroredInController()) ) {
-			// as plane data is removed, it will remove its aside and track
-			document.CPU.globalController.drawPlane(planeName);
-		}
 
 		return true;
 	},
@@ -233,6 +245,12 @@ export const planes = {
 	 * @param      {string}   planeName     The plane name
 	 */
 	panelReorder: function(planeName) {
+		if (this.isController) {
+			// the controller only mirrors : never reorder the audiotag's own
+			// points object, just move the DOM nodes to match its data
+			this.mirrorPanelReorder(planeName);
+			return;
+		}
 		// TODO we may lose focused element. Store it to refocus it at the end
 		this.planeSort(planeName);
 		if (!this.planePanel(planeName)) {
@@ -292,6 +310,11 @@ export const planes = {
 			this.plane(planeName)._st_max = start;
 		}
 
+		if ( (!this.isController) && (this.mirroredInController()) ) {
+			// controller is a pure mirror : reflect this exact point
+			document.CPU.globalController.mirrorPoint(planeName, pointName);
+		}
+
 		return true;
 	},
 
@@ -334,6 +357,12 @@ export const planes = {
 			nav.innerHTML = '';
 		}
 		this.refreshPlane(planeName);
+
+		if ( (!this.isController) && (this.mirroredInController()) ) {
+			// bulk can add, update but also drop points : rebuild the whole
+			// mirrored plane from the audiotag so no stale entry survives
+			document.CPU.globalController.mirrorPlane(planeName);
+		}
 		return true;
 	},
 
@@ -388,6 +417,12 @@ export const planes = {
 		if (plane._st_max < start) {
 			plane._st_max = start;
 		}
+
+		if ( (!this.isController) && (this.mirroredInController()) ) {
+			// reflect new start/end (track position) and any text change, keep
+			// the panel ordered without touching the audiotag data
+			document.CPU.globalController.mirrorPoint(planeName, pointName);
+		}
 	},
 
 	/**
@@ -409,6 +444,12 @@ export const planes = {
 			pointName
 		});
 
+		if ( (!this.isController) && (this.mirroredInController()) ) {
+			// mirror first, while the point still exists in the audiotag data is
+			// not required for a removal : just drop the matching controller DOM
+			document.CPU.globalController.mirrorRemovePoint(planeName, pointName);
+		}
+
 		this.pointTrack(planeName, pointName)?.remove();
 		this.pointPanel(planeName, pointName)?.remove();
 
@@ -420,9 +461,6 @@ export const planes = {
 		}
 		plane._st_max = _st_max;
 
-		if ( (!this.isController) && (this.mirroredInController()) ) {
-			document.CPU.globalController.removePoint(planeName, pointName);
-		}
 		if (plane.points[pointName]) {
 			delete plane.points[pointName];
 		}
@@ -461,6 +499,14 @@ export const planes = {
 	 * @private
 	 */
 	repositionTracks: function() {
+		if (!this.audiotag) {
+			return;
+		}
+		if (this.isController) {
+			// controller mirrors both audiotag planes and its own private planes
+			this.repositionMirroredTracks();
+			return;
+		}
 		if (uncertainDuration(this.audiotag.duration)) {
 			// duration still unkown
 			return ;

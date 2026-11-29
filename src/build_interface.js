@@ -95,10 +95,31 @@ export function buildInterface(elCPU) {
 		elCPU.shadowId('nativeshare')?.addEventListener('click', nativeShare, passiveEvent);
 	}
 
-	const canonical_element = elCPU.shadowId('canonical'); 
+	const canonical_element = elCPU.shadowId('canonical');
 	if (canonical_element) {
 		preventLinkOnSamePage( canonical_element );
 	}
+
+	// Chrome can fire loadedmetadata before the duration is known, and a stream or
+	// a late metadata load can change it afterwards : reposition the timeline
+	// points on both events. Defined before the early return so a
+	// <cpu-controller> that starts without an audiotag can bind the listeners as
+	// soon as one is attached (see attachAudiotagToInterface()).
+	elCPU.attachDurationListeners = () => {
+		const audiotag = elCPU.audiotag;
+		if (!audiotag) {
+			return;
+		}
+		const reposition = (event) => {
+			// ignore stray events from an audiotag that is no longer attached
+			if (event.target !== elCPU.audiotag) {
+				return;
+			}
+			elCPU.repositionTracks();
+		};
+		audiotag.addEventListener('durationchange', reposition, passiveEvent);
+		audiotag.addEventListener('loadedmetadata', reposition, passiveEvent);
+	};
 
 	if (!elCPU.audiotag)  {
 		// <cpu-controller> without <cpu-audio> , see https://github.com/dascritch/cpu-audio/issues/91
@@ -107,7 +128,7 @@ export function buildInterface(elCPU) {
 
 	elCPU.container.addEventListener('pointerenter', () => audiotagPreloadMetadata(elCPU.audiotag), oncePassiveEvent);
 
-	elCPU.audiotag.addEventListener('durationchange', () => elCPU.repositionTracks(), passiveEvent);
+	elCPU.attachDurationListeners();
 
 	buildChaptersLoader(elCPU);
 	buildPlaylist();
