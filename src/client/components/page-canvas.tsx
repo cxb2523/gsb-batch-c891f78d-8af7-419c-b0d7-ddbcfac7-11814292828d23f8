@@ -26,7 +26,7 @@ export function PageCanvas({revision, ...props}: PageCanvasProps & {revision: nu
 }
 
 function FabricPage({page, width, height, scrollAreaRef, onActivate, saved}: PageCanvasProps & {saved: {current: SavedSelection}}) {
-  const { registerCanvas, unregisterCanvas, canvasReady, pageView, editors, activePageId } = useEditor();
+  const { registerCanvas, unregisterCanvas, markPageReady, canvasReady, pageView, editors, activePageId } = useEditor();
   const canvasElRef = useRef<HTMLCanvasElement>(null);
   const fabricRef = useRef<fabric.Canvas | null>(null);
   const [markers, setMarkers] = useState<{id: string; name: string; left: number; top: number; width: number; height: number}[]>([]);
@@ -238,7 +238,9 @@ function FabricPage({page, width, height, scrollAreaRef, onActivate, saved}: Pag
   // design opened later adopts its own frame (app.tsx), which can land after
   // this canvas was made and before it was registered, so applyDimensions in
   // use-canvas never reached it: a 1080x1350 design drew on a 1080x1080
-  // canvas and exports read the same cut-off canvas. Follow the frame.
+  // canvas and exports read the same cut-off canvas. Follow the frame, and
+  // only report the page export-ready once its own logical size is applied —
+  // an export racing this effect would otherwise read the stale birth size.
   useEffect(() => {
     const c = fabricRef.current;
     if (!c) return;
@@ -247,7 +249,8 @@ function FabricPage({page, width, height, scrollAreaRef, onActivate, saved}: Pag
     c.setDimensions({ width, height }, { cssOnly: true });
     c.setViewportTransform([dpr, 0, 0, dpr, 0, 0]);
     c.requestRenderAll();
-  }, [width, height]);
+    markPageReady(page.id, width, height);
+  }, [width, height, page.id, markPageReady]);
 
   return (
     <div style={{ width, height, position: "relative" }}>

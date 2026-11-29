@@ -8,6 +8,13 @@ import { reflowCanvas, type Dimensions } from "../resize";
 import { buildColorMap, brandFontFor, isHex } from "../lib/brand";
 import { moveToPage, pageUnderObject, watchPagePreview } from "../lib/page-drag";
 import { downloadDataURL, exportPagesToPDF, renderPageToPNG, slugify } from "../lib/export";
+import {
+  buildPagePNGs,
+  buildPDFPageImages,
+  createExportRegistry,
+  waitForReadyPages,
+  type CanvasRegistry,
+} from "../lib/page-export";
 
 const MAX_HISTORY = 50;
 
@@ -49,6 +56,12 @@ export function useCanvasState(onChange: () => void = () => {}) {
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const canvasMapRef = useRef<Map<string, fabric.Canvas>>(new Map());
+  // A canvas is registered as soon as Fabric constructs it, but its logical
+  // size is set in a separate effect that can run after registration (the
+  // design's frame lands asynchronously, and a resize retargets every page).
+  // This map records the logical size a page has actually applied, so an export
+  // never reads a canvas that is still showing the frame it was born at.
+  const readySizeMapRef = useRef<Map<string, { width: number; height: number }>>(new Map());
   const historyMapRef = useRef<Map<string, CanvasHistory>>(new Map());
   const [activeCanvasId, setActiveCanvasId] = useState<string | null>(null);
   const activeCanvasIdRef = useRef<string | null>(null);
@@ -116,6 +129,7 @@ export function useCanvasState(onChange: () => void = () => {}) {
 
   const unregisterCanvas = useCallback((pageId: string) => {
     canvasMapRef.current.delete(pageId);
+    readySizeMapRef.current.delete(pageId);
     historyMapRef.current.delete(pageId);
     updateUndoRedoState();
     // The snapshot holds JSON keyed by page id. Once a page it captured is
@@ -126,6 +140,21 @@ export function useCanvasState(onChange: () => void = () => {}) {
       setCanUndoResize(false);
     }
   }, [updateUndoRedoState]);
+
+  // PageCanvas calls this once its dimension effect has applied the frame it
+  // was just rendered with. Until then an export waits rather than reading the
+  // canvas's stale birth size.
+  const markPageReady = useCallback((pageId: string, width: number, height: number) => {
+    const current = readySizeMapRef.current.get(pageId);
+    if (current?.width === width && current?.height === height) return;
+    readySizeMapRef.current.set(pageId, { width, height });
+  }, []);
+
+  // Registry handed to the export orchestration: a canvas is only visible while
+  // it is registered, mounted, and carrying the logical size it last applied.
+  const exportRegistryRef = useRef<CanvasRegistry>(
+    createExportRegistry(canvasMapRef.current, readySizeMapRef.current)
+  );
 
   const setActiveCanvas = useCallback((pageId: string) => {
     const prevId = activeCanvasIdRef.current;
@@ -519,55 +548,88 @@ export function useCanvasState(onChange: () => void = () => {}) {
 
   // ── Export ──────────────────────────────────────────────────────────
 
-  // Page ids come from the design, which owns their order. A Map has none.
-  const canvasesForPages = useCallback(
-    (pageIds: string[]) =>
-      pageIds
-        .map((id) => canvasMapRef.current.get(id))
-        .filter((c): c is fabric.Canvas => Boolean(c)),
+  // Every export reads the page's own Fabric canvas and its own logical size,
+  // never the shared canvasWidth/canvasHeight: that state lags behind a design
+  // switch, a page deletion and a frame resize, which is what produced cut-off
+  // PNGs and wrong-aspect PDF pages. The registry (canvasMapRef) only contains
+  // canvases that have mounted; waitForReadyPages covers the not-yet-mounted
+  // gap and skips anything that never becomes ready.
+  const exportPNG = useCallback(
+    async (designName: string) => {
+      const pageId = activeCanvasIdRef.current;
+      if (!pageId) return;
+      const { pages, skipped } = await waitForReadyPages([pageId], exportRegistryRef.current);
+      if (skipped.length > 0 || pages.length === 0) {
+        console.warn(`Page ${pageId} is not ready; PNG export skipped.`);
+        return;
+      }
+      const [page] = pages;
+      // The registry returns the live fabric.Canvas; only its structural
+      // ExportCanvas surface is typed here, so widen back for the render call.
+      downloadDataURL(
+        renderPageToPNG(page.canvas as fabric.StaticCanvas),
+        `${slugify(designName)}.png`,
+      );
+    },
     []
   );
 
-  const exportPNG = useCallback(
-    (designName: string) => {
-      const canvas = getActiveCanvas();
-      if (!canvas) return;
-      downloadDataURL(renderPageToPNG(canvas), `${slugify(designName)}.png`);
-    },
-    [getActiveCanvas]
-  );
-
   const exportAllPNG = useCallback(
-    (pageIds: string[], designName: string) => {
-      const canvases = canvasesForPages(pageIds);
-      const slug = slugify(designName);
-      // Ceiling: one download per page, staggered. Browsers drop downloads fired
-      // in the same tick, and prompt once for a burst. Fine for the 5-20 slides a
-      // social carousel runs to. If designs ever get long enough for that to be a
-      // nuisance, zip them (fflate is already in the tree under jspdf) rather than
-      // adding a dependency. The editor mounts every page's canvas at once, so it
-      // runs out of memory well before this does.
-      canvases.forEach((canvas, i) => {
-        setTimeout(() => downloadDataURL(renderPageToPNG(canvas), `${slug}-${i + 1}.png`), i * 250);
-      });
+    async (pageIds: string[], designName: string) => {
+      setExporting(true);
+      try {
+        const { downloads, skipped } = await buildPagePNGs(
+          pageIds,
+          exportRegistryRef.current,
+          designName,
+        );
+        if (skipped.length > 0) {
+          console.warn(`Skipped ${skipped.length} page(s) that were not ready:`, skipped);
+        }
+        const slug = slugify(designName);
+        // Ceiling: one download per page, staggered. Browsers drop downloads
+        // fired in the same tick, and prompt once for a burst. Fine for the
+        // 5-20 slides a social carousel runs to. If designs ever get long
+        // enough for that to be a nuisance, zip them (fflate is already in the
+        // tree under jspdf) rather than adding a dependency. The editor mounts
+        // every page's canvas at once, so it runs out of memory well before
+        // this does.
+        downloads.forEach((entry) => {
+          setTimeout(
+            () => downloadDataURL(entry.dataURL, `${slug}-${entry.index + 1}.png`),
+            entry.index * 250,
+          );
+        });
+      } finally {
+        setExporting(false);
+      }
     },
-    [canvasesForPages]
+    []
   );
 
   const exportPDF = useCallback(
     async (pageIds: string[], designName: string) => {
-      const canvases = canvasesForPages(pageIds);
-      if (canvases.length === 0) return;
       setExporting(true);
       try {
-        await exportPagesToPDF(canvases, canvasWidth, canvasHeight, `${slugify(designName)}.pdf`);
+        const { images, skipped } = await buildPDFPageImages(
+          pageIds,
+          exportRegistryRef.current,
+        );
+        if (images.length === 0) {
+          console.warn("No page canvas is ready; PDF export skipped.");
+          return;
+        }
+        if (skipped.length > 0) {
+          console.warn(`Skipped ${skipped.length} page(s) that were not ready:`, skipped);
+        }
+        await exportPagesToPDF(images, `${slugify(designName)}.pdf`);
       } catch (e) {
         console.error("Failed to export PDF:", e);
       } finally {
         setExporting(false);
       }
     },
-    [canvasesForPages, canvasWidth, canvasHeight]
+    []
   );
 
   // ── Serialization ───────────────────────────────────────────────────
@@ -737,6 +799,7 @@ export function useCanvasState(onChange: () => void = () => {}) {
     // Canvas map management
     registerCanvas,
     unregisterCanvas,
+    markPageReady,
     setActiveCanvas,
     activeCanvasId,
     canvasMap: canvasMapRef,

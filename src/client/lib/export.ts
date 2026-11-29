@@ -37,37 +37,48 @@ export function slugify(name: string, fallback = "design"): string {
   return slug || fallback;
 }
 
+/** One rendered page plus the logical page box it has to fill in the PDF. */
+export interface PDFPageInput {
+  dataURL: string;
+  width: number;
+  height: number;
+}
+
 /**
  * Assemble the pages into one PDF, the only format LinkedIn accepts for a
  * swipeable carousel since it retired native multi-image carousels in 2023.
  *
- * jsPDF swaps the page box to match `orientation`, so the orientation has to
- * agree with the format array or a landscape design comes out portrait. `px` is
- * CSS px, so the design's own dimensions become the page box and a 1080x1350
- * carousel keeps the 4:5 aspect LinkedIn recommends.
+ * Each page gets its own page box matched to *its own* logical dimensions, so a
+ * design whose pages differ in size keeps every slide's aspect ratio instead
+ * of stretching them onto one shared frame. jsPDF swaps the page box to match
+ * `orientation`, so the orientation is chosen per page from that page's box.
+ * `px` is CSS px, so a 1080x1350 carousel keeps the 4:5 aspect LinkedIn
+ * recommends.
  *
  * Imported on demand: jsPDF is the single largest thing this app can load, and
  * only the export path ever needs it.
  */
-export async function buildCarouselPDF(canvases: fabric.Canvas[], width: number, height: number) {
+export async function buildCarouselPDF(pages: PDFPageInput[]) {
   const { jsPDF } = await import("jspdf");
-  const orientation = width > height ? "landscape" : "portrait";
-  const doc = new jsPDF({ orientation, unit: "px", format: [width, height], compress: true });
+  const first = pages[0];
+  const orientation = first.width > first.height ? "landscape" : "portrait";
+  const doc = new jsPDF({
+    orientation,
+    unit: "px",
+    format: [first.width, first.height],
+    compress: true,
+  });
 
-  canvases.forEach((canvas, i) => {
-    if (i > 0) doc.addPage([width, height], orientation);
-    doc.addImage(renderPageToPNG(canvas), "PNG", 0, 0, width, height);
+  pages.forEach((page, i) => {
+    const pageOrientation = page.width > page.height ? "landscape" : "portrait";
+    if (i > 0) doc.addPage([page.width, page.height], pageOrientation);
+    doc.addImage(page.dataURL, "PNG", 0, 0, page.width, page.height);
   });
 
   return doc;
 }
 
-export async function exportPagesToPDF(
-  canvases: fabric.Canvas[],
-  width: number,
-  height: number,
-  filename: string,
-) {
-  const doc = await buildCarouselPDF(canvases, width, height);
+export async function exportPagesToPDF(pages: PDFPageInput[], filename: string) {
+  const doc = await buildCarouselPDF(pages);
   doc.save(filename);
 }

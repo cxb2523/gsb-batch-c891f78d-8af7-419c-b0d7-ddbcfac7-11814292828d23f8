@@ -36,6 +36,8 @@ export interface EditorContextValue {
   // Canvas (multi-canvas)
   registerCanvas: (pageId: string, canvas: fabric.Canvas) => () => void;
   unregisterCanvas: (pageId: string) => void;
+  /** Record the logical size a page's canvas has actually applied. */
+  markPageReady: (pageId: string, width: number, height: number) => void;
   setActiveCanvas: (pageId: string) => void;
   activeCanvasId: string | null;
   canvas: fabric.Canvas | null;
@@ -66,8 +68,8 @@ export interface EditorContextValue {
   zoomToFit: () => void;
   zoomIn: () => void;
   zoomOut: () => void;
-  exportPNG: (designName: string) => void;
-  exportAllPNG: (pageIds: string[], designName: string) => void;
+  exportPNG: (designName: string) => Promise<void>;
+  exportAllPNG: (pageIds: string[], designName: string) => Promise<void>;
   exportPDF: (pageIds: string[], designName: string) => Promise<void>;
   exporting: boolean;
   getCanvasJSON: () => string;
