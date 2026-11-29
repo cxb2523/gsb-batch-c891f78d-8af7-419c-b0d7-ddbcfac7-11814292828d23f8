@@ -181,6 +181,9 @@ export function useChartLifecycle<TSurface extends ISciChartSurfaceBase, TInitRe
 
         return () => {
             rootElement!.removeChild(chartRoot);
+            // leave the group right away, so its state reflects the charts that are actually mounted even
+            // while an in-flight init resolves later. Idempotent, since performCleanup removes it again.
+            groupContext?.removeChartFromGroup(chartId);
             // wait for init to finish before deleting it; a failed init has nothing left to delete
             initPromise.then(
                 result => result && performCleanup(result),

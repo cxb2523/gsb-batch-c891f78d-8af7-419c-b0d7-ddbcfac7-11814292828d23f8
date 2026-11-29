@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file is not shipped in the npm package — the tarball root is `lib/`, which carries
 `README_NPM.md` as its readme.
 
+## [Unreleased]
+
+### Fixed
+
+-   `SciChartGroup` and `ChartGroupLoader` keep their state correct when charts join or leave the group
+    after it initialized. A chart joining makes the group uninitialized again until it has initialized
+    and rendered, so `onInit` and `onRendered` run again with the charts that are alive; its fallback
+    comes back meanwhile. `onDelete` runs once on unmount with the charts still in the group, never with
+    one that unmounted earlier.
+-   The group state is now replaced rather than mutated in place, so React always sees the change.
+
 ## [2.3.0]
 
 ### Added

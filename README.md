@@ -218,6 +218,19 @@ On unmount, the steps run in this order:
 `ChartGroupLoader` calls its `onInit` while its fallback is still shown, and its `onRendered` once the
 fallback has been removed.
 
+### Charts joining or leaving a group
+
+The charts in a `ChartGroupLoader` (or a `SciChartGroup`) need not be fixed. A conditionally rendered
+chart, a route change or an asynchronous mount can add one after the group initialized, or remove one.
+
+The group state follows the charts it holds, so a chart joining an initialized group makes the group
+uninitialized again: its fallback comes back, and `onInit` and then `onRendered` run again once the new
+chart has initialized and rendered. Both callbacks receive the init results of the charts that are in
+the group at that moment, so a chart that has been unmounted is never among them.
+
+`onDelete` runs once, when the group itself unmounts, with the charts that are still in it and have
+finished initializing. A chart that unmounted earlier has already left the group and is not included.
+
 ## Type registration (SciChart v6)
 
 A chart definition names its parts as strings — `{ type: "LineSeries" }`. A string cannot pull code
