@@ -5,6 +5,38 @@
 
 ---
 
+## 1.6.2 · 重播 / 跳过 / 揭幕的彻底收尾（2026-11-30）
+
+**改**：把"每一轮启动动画"当成有明确生命周期的对象，退出时把声源、定时器、画布
+全部收干净，重播只保留新一轮。
+
+- 新增集中收尾 `teardown()`：置 `finished` 阻止旧时间线继续 → 释放等待中的确认
+  （按钮 / Enter / Space）→ 停 TTS 与真声素材 → 停光场与轨迹计时器 → 摘掉全局
+  输入监听（解锁 / Esc / voiceschanged）。
+- `replay()` 先 `teardown()` 再 `bgm.stop(0)` 立刻静音释放旧元素，然后才重新注入
+  `splash.js`。
+- `finish()` 幂等：重复调用不重复写播放标记、不重复派发 `dsh-startup:done`、
+  不重复移除根节点；`requestSkip()` 统一走 `finish()`。
+- BGM `stop()`：淡出时长仍生效；淡出结束（或 `ms=0` 时立即）把 `el` 置空、清掉
+  斜坡定时器、暂停并摘掉 `src`，重播新建的元素不会与旧元素同时出声。
+- Canvas 光场 `stop()`：先把全局 `__DSH_STARTUP_FIELD__` 清空（外部读不到失效句柄），
+  句柄自身标 `stopped`；`stop` 幂等。
+
+**为什么**：设置页「立即预览」重播、或用户按 Esc 跳过之后，常出现背景音乐叠着放、
+语音还在念、Canvas 光场继续跑。根因有三处：
+
+1. `var fieldHandle = null` 写在 `startField()` **之后**，运行到那一行会把刚赋好的
+   句柄重置成 null，导致 `stopField()` 永远空转 —— 光场从未真正停过。
+2. 真声台词走 WebAudio `BufferSource`，`speechSynthesis.cancel()` 停不了它。
+3. BGM 的 `stop()` 只淡出 + `pause`，元素引用和斜坡定时器留在旧闭包里；`replay()`
+   新建的元素于是和旧元素两轨并列。
+
+**验证**：四套冒烟 379 项全过（`smoke-splash` 新增第 [16] 节 27 条，含运行时断言：
+光场全局引用清空、旧 BGM 元素被 pause+摘 src、淡出中重播立即收干净、重复
+skip/finish 只派发一次 done、跑到 `waitAction` 后跳过摘掉全部确认监听）。
+反向验证 5 处已知缺陷（复位 fieldHandle / 去掉 finish 幂等守卫 / BGM `stop` 不复位
+`el` / 跳过不摘全局监听 / 不摘 `waitAction` 键盘监听）均触发失败。
+
 ## 1.6.1 · 完整素材开源版（2026-11-27）
 
 **改**：素材改为随仓库与 Release 完整发布，不再维护「只有代码和 line-6」的公开版。

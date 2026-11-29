@@ -87,6 +87,9 @@
     sfx: 'audio',               // audio=真素材（用户音频里抠的音效）/ synth=现场合成
     voiceSource: 'asset',       // asset=优先用真声素材 / tts=全部 TTS 合成
     voiceLead: 240,             // 提示音之后留一小段空白再开口
+    bgm: true,                  // 背景音乐（lib/assets/bgm.mp3）
+    bgmVolume: 0.2,             // 素材已归一，0.2 ≈ 混音里 −32 dBFS
+    bgmDuck: true,              // 台词出声时自动闪避（−9 dB）
     identity: 'JOYCE MOORE',    // ← 设置页可改的"身份名称"
     identityId: '0087',
     accessLevel: '3',
@@ -218,15 +221,17 @@
 
   /** 重播：把运行时脚本重新挂一次（配置/身份名称改动后 preview 用它）。 */
   function injectSelf() {
-    /* 重播（设置页「立即预览」/ 改完配置重放）：先把**这一轮**的声源收掉。
-       脚本被重新注入后是一份全新的模块实例，BGM 的 audio 元素挂在旧闭包里，
-       不在这里叫停就会和新实例的那一轨叠着放。
+    /* 重播（设置页「立即预览」/ 改完配置重放）：先把**这一轮**彻底收掉。
+       脚本被重新注入后是一份全新的模块实例，声源/定时器/画布都挂在旧闭包里，
+       不在这里停就会和新实例那一轮叠着放、一起跑。
+       teardown() 负责：停掉旧时间线（置 finished，后续步骤不会再开口）、
+       释放等待中的确认按钮与键盘监听、停语声、停光场与轨迹计时器、摘全局输入监听。
+       它不写播放标记、不派发 done —— 重播不是"这一轮播完了"。
+       bgm 单独 stop(0)：淡出时长传 0 表示立刻静音并释放元素，避免新一轨起播时旧元素还在响。
        bgm / voice 都是 var 提升的同一作用域变量，这里是运行期调用，不会是 undefined；
        仍然包 try 是因为重播路径绝不允许抛。 */
-    try { bgm.stop(0) } catch (e) { /* 重播不许抛 */ }
-    try { voice.stop() } catch (e) { /* 同上 */ }
-    try { stopField() } catch (e) { /* 同上 */ }
-    try { if (ui.traceTimer) { clearInterval(ui.traceTimer); ui.traceTimer = null } } catch (e) { /* 同上 */ }
+    try { teardown() } catch (e) { /* 重播不许抛 */ }
+    try { bgm.stop(0) } catch (e) { /* 同上 */ }
     window.__DSH_STARTUP_LOADED__ = false
     var old = document.getElementById(ROOT_ID)
     if (old && old.parentNode) old.parentNode.removeChild(old)
@@ -255,7 +260,7 @@
   }
 
   /* 最后一道保险：无论前面哪一步抛异常，都不许把用户留在黑幕里 */
-  setTimeout(function () {
+  var failsafeTimer = setTimeout(function () {
     try {
       var r = document.getElementById(ROOT_ID)
       if (r && r.classList && r.classList.contains('dsu-boot')) {
@@ -835,6 +840,10 @@
     ui.reticle.appendChild(ui.reticleScan)
   })()
 
+  /* fieldHandle 必须在 startField() 之前声明：函数声明会提升，但 `var fieldHandle = null`
+     不会。原来声明写在 startField() 之后，运行到那一行会把刚赋好的句柄重置成 null，
+     于是 stopField() 永远空转、Canvas 光场在揭幕/重播后继续跑。 */
+  var fieldHandle = null
   startField()
 
   /* ── 时间线引擎 ───────────────────────────────────────────────────────── */
@@ -878,9 +887,11 @@
       }
       function onClick(e) { e.preventDefault(); fin() }
       function cleanup() {
-        ui.btn.removeEventListener('click', onClick)
-        ui.action.removeEventListener('click', onClick)
-        document.removeEventListener('keydown', onKey)
+        /* 用 try 逐条摘：某个节点缺失时不能让异常中断后面的清理，
+           否则 Promise 永远不 resolve、监听也漏在里面。 */
+        try { if (ui.btn) ui.btn.removeEventListener('click', onClick) } catch (err) {}
+        try { if (ui.action) ui.action.removeEventListener('click', onClick) } catch (err) {}
+        try { document.removeEventListener('keydown', onKey) } catch (err) {}
         var i = waiters.indexOf(fin)
         if (i >= 0) waiters.splice(i, 1)
       }
@@ -1001,8 +1012,6 @@
    * Canvas 以 devicePixelRatio（上限 1.75）渲染，但所有图形都刻意保持低对比，
    * 既让画面持续有生命，又不会变成屏保。减少动态效果时只画一帧静态构图。
    * ========================================================================== */
-  var fieldHandle = null
-
   function stopField() {
     if (!fieldHandle) return
     fieldHandle.stop()
@@ -1218,7 +1227,7 @@
     }
 
     function frame() {
-      if (!fieldHandle) return
+      if (!fieldHandle || handle.stopped) return
       draw(fieldNow(), false)
       frames++
       if (fieldHandle) fieldHandle.frames = frames
@@ -1226,10 +1235,12 @@
     }
 
     function onResize() {
+      if (handle.stopped) return
       resize()
       draw(fieldNow(), true)
     }
     function onVisibility() {
+      if (handle.stopped) return
       if (document.hidden) {
         if (raf) { window.cancelAnimationFrame(raf); raf = 0 }
       } else if (!reduced && !raf) {
@@ -1237,18 +1248,25 @@
       }
     }
 
-    fieldHandle = {
+    var handle = {
       frames: 0,
+      stopped: false,
       width: function () { return W },
       height: function () { return H },
       draw: function (ms, still) { draw(ms || 0, !!still) },
       stop: function () {
+        if (handle.stopped) return
+        handle.stopped = true
         if (raf) { window.cancelAnimationFrame(raf); raf = 0 }
         window.removeEventListener('resize', onResize)
         document.removeEventListener('visibilitychange', onVisibility)
+        /* 清空全局引用：外部（调试面板 / 测试 / 宿主）读到时不应该是失效句柄。
+           句柄本身保留 stopped=true，拿到旧引用的代码也能判断它已经停了。 */
+        try { if (window.__DSH_STARTUP_FIELD__ === handle) window.__DSH_STARTUP_FIELD__ = null } catch (e) {}
       }
     }
-    window.__DSH_STARTUP_FIELD__ = fieldHandle
+    fieldHandle = handle
+    window.__DSH_STARTUP_FIELD__ = handle
     window.addEventListener('resize', onResize)
     document.addEventListener('visibilitychange', onVisibility)
     resize()
@@ -1322,6 +1340,7 @@
        拿不到就自动回落到下面合成的音，功能不依赖网络/素材存在与否。 */
     var buffers = {}
     var fetching = {}
+    var live = []   /* 正在播放的真声素材 BufferSource，收尾时逐个停 */
     function loadAsset(name) {
       if (C.sfx === 'synth') return
       if (buffers[name] || fetching[name]) return
@@ -1358,6 +1377,8 @@
     /** 播素材并等它播完，resolve 实际时长(ms)。拿不到素材 resolve 0。 */
     function playAssetAndWait(name, gain) {
       return new Promise(function (resolve) {
+        /* 这一轮已经收尾（跳过 / 揭幕 / 重播）：不再起新的声源。 */
+        if (finished || skipped) { resolve(0); return }
         var c = ac(true)
         var buf = buffers[name]
         if (!c || !buf) { resolve(0); return }
@@ -1367,10 +1388,34 @@
           var g = c.createGain()
           g.gain.value = Math.min(1, (gain == null ? 0.85 : gain) * clamp01(C.voiceVolume, 0, 1) * 1.6)
           src.connect(g); g.connect(c.destination)
-          src.onended = function () { resolve(Math.round(buf.duration * 1000)) }
+          /* 真声素材不是 speechSynthesis，cancel() 停不了它 ——
+             自己记账，收尾时逐个 stop，否则跳过/重播后这句还会念下去。 */
+          var entry = { src: src, g: g, settle: null }
+          live.push(entry)
+          function settle(ms) {
+            var i = live.indexOf(entry)
+            if (i >= 0) live.splice(i, 1)
+            resolve(ms)
+          }
+          entry.settle = settle
+          src.onended = function () { settle(Math.round(buf.duration * 1000)) }
           src.start()
         } catch (e) { resolve(0) }
       })
+    }
+
+    /** 停掉所有正在播的真声素材（跳过 / 揭幕 / 重播） */
+    function stopAll() {
+      var list = live.slice()
+      live.length = 0
+      for (var i = 0; i < list.length; i++) {
+        var e = list[i]
+        try { if (e.g) e.g.gain.value = 0 } catch (err) {}
+        try { e.src.stop() } catch (err) {}
+        /* 手动 stop 不一定触发 onended，补一次，避免等待中的 Promise 永远挂着 */
+        try { e.src.onended = null } catch (err) {}
+        try { if (e.settle) e.settle(0) } catch (err) {}
+      }
     }
 
     function playAsset(name, gain) {
@@ -1393,6 +1438,7 @@
       preload: function () { loadAsset('sfx-tick'); loadAsset('sfx-ticks-run') },
       ensureAsset: ensureAsset,
       playAssetAndWait: playAssetAndWait,
+      stopAll: stopAll,
       /* 文字渐显 / 阶段推进 / 按钮确认 —— 优先用真素材 */
       tick: function () { if (!playAsset('sfx-tick', 0.45)) tone(1760, 0.035, 'square', 0.022) },
       confirm: function () { if (!playAsset('sfx-tick', 0.85)) { tone(660, 0.09, 'triangle', 0.07); tone(990, 0.17, 'triangle', 0.055, 0.085) } },
@@ -1431,6 +1477,8 @@
     var timer = null
     var level = 0        /* 当前音量 0..1 */
     var want = 0         /* 目标音量 */
+    var pendingNode = null   /* 正在走淡出的元素（stop 后 el 已置空，靠它收尾） */
+    var pendingTimer = null  /* 淡出结束后 pause / 摘 src 的定时器 */
 
     function base() { return clamp01(C.bgmVolume, 0, 1) }
     function on() { return C.bgm !== false && base() > 0 }
@@ -1440,21 +1488,24 @@
     /* 这里的守卫**不能用全局 finished**：finish() 会先把 finished 置真，
        斜坡会被自己的标志当场掐断，揭幕的淡出就变成硬切 —— 1.2.1 实机就是这个
        症状（音乐秒断）。所以用 bgm 自己的 stopping：只有"要往上抬"才拒绝。 */
-    function ramp(to, ms) {
+    function ramp(to, ms, node) {
+      /* node 参数用于 stop()：那时闭包里的 el 已经被立刻释放，
+         斜坡要继续操作被停的那个元素，直到淡出结束。 */
+      var targetEl = node || el
       want = Math.max(0, Math.min(1, to))
-      if (timer || !el) return
+      if (timer || !targetEl) return
       var step = Math.max(0.01, Math.abs(want - level) / Math.max(1, ms / 30))
       timer = setInterval(function () {
-        if (!el || (stopping && want > 0)) { clearInterval(timer); timer = null; return }
+        if (!targetEl || (stopping && want > 0)) { clearInterval(timer); timer = null; return }
         var d = want - level
         if (Math.abs(d) <= step) { level = want; clearInterval(timer); timer = null }
         else level += d > 0 ? step : -step
-        try { el.volume = Math.max(0, Math.min(1, level)) } catch (e) {}
+        try { targetEl.volume = Math.max(0, Math.min(1, level)) } catch (e) {}
       }, 30)
     }
 
     function prepare() {
-      if (el || failed || !on()) return
+      if (el || failed || stopping || !on()) return
       try {
         el = document.createElement('audio')
         el.src = assetUrl('bgm')
@@ -1468,7 +1519,7 @@
       /** 提前建元素把文件缓冲起来，用户一点就能出声 */
       prepare: prepare,
       start: function () {
-        if (started || failed || !on()) return
+        if (started || stopping || failed || !on()) return
         if (!el) prepare()
         if (!el) return
         started = true
@@ -1477,11 +1528,15 @@
           /* 被自动播放策略拦下（web profile 的浏览器默认）：复位，等 unlock() 再起。
              桌面端 Electron 默认宽松，这句通常不会执行。 */
           if (p && typeof p.catch === 'function') {
+            var node0 = el
             p.catch(function () {
+              /* el 可能已被 stop() 置空：只处理仍是当前元素的这一次拒绝，
+                 否则会把新一轮的状态/定时器错乱掉。 */
+              if (stopping || el !== node0) return
               started = false
               if (timer) { clearInterval(timer); timer = null }
               level = 0
-              try { el.volume = 0; el.pause() } catch (e) {}
+              try { node0.volume = 0; node0.pause() } catch (e) {}
             })
           }
           ramp(target(false), 900)
@@ -1492,18 +1547,55 @@
         if (!started || failed || !el || finished || stopping) return
         ramp(target(ducked), ducked ? 220 : 600)
       },
-      /** 揭幕：淡出后停掉，避免和主界面抢声。重复调用只认第一次的时长。 */
+      /** 揭幕 / 跳过 / 重播：淡出后停掉，避免和主界面或新一轮抢声。
+          幂等：已在淡出时再调不会重启淡出；但传入 ms=0（重播）时会把还在淡出的
+          旧元素立刻收干净 —— 重播必须保证旧一轨此刻就不再出声。
+          淡出结束后把元素引用、斜坡定时器、状态一并释放：
+          旧一轮的 audio 元素挂在旧闭包里，不释放就会和新一轮那一轨同时出声。 */
       stop: function (ms) {
-        if (!started || !el || stopping) return
-        stopping = true
-        var node = el
         var wait = ms == null ? 900 : ms
-        ramp(0, wait)
-        setTimeout(function () {
+        /* 已经在停：只有"立刻停"的请求需要把淡出中的元素提前收干净。 */
+        if (stopping) {
+          if (wait <= 0 && pendingNode) {
+            if (timer) { clearInterval(timer); timer = null }
+            if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null }
+            release(pendingNode)
+            pendingNode = null
+          }
+          return
+        }
+        var node = el
+        stopping = true
+        /* 没有声源（没起播 / 已被停过）就没有淡出可言，直接标记为已停即可。 */
+        if (!node) { started = false; return }
+        started = false
+        pendingNode = node
+        /* 释放元素：立刻把闭包里的引用摘掉，之后 prepare/start/duck 都拿不到它，
+           新一轮建的元素不会和这个旧元素同时出声。斜坡仍持有 node 继续走完淡出。
+           ms=0（重播路径）没有淡出可走，立即静音并 pause，绝不给新一轨留一个还在响的旧元素。 */
+        el = null
+        if (wait <= 0) {
           if (timer) { clearInterval(timer); timer = null }
-          try { node.pause() } catch (e) {}
+          release(node)
+          pendingNode = null
+          return
+        }
+        ramp(0, wait, node)
+        pendingTimer = setTimeout(function () {
+          if (timer) { clearInterval(timer); timer = null }
+          pendingTimer = null
+          release(node)
+          if (pendingNode === node) pendingNode = null
         }, wait + 160)
       }
+    }
+
+    /** 立即静音、暂停并摘掉音源，让浏览器尽早回收（重播多轮不积累解码器）。 */
+    function release(node) {
+      if (!node) return
+      level = 0
+      try { node.volume = 0; node.pause() } catch (e) {}
+      try { node.removeAttribute('src'); node.load() } catch (e) {}
     }
   })()
 
@@ -1648,6 +1740,9 @@
         /* 有真声素材就优先用素材（音色就是你给的那个）；拿不到再回落 TTS */
         if (asset && C.voice && C.voiceSource !== 'tts' && !finished) {
           return audio.ensureAsset(asset).then(function (ok) {
+            /* ensureAsset 是异步的：等素材期间用户可能已经跳过 / 重播，
+               teardown 已把上一轮标成 finished 并停过声源。这里必须再挡一次，
+               否则会有一条新的 BufferSource 在 stopAll() 之后才起播、漏收。 */
             if (!ok || finished) return 0
             if (C.voiceCue !== false) audio.cue()
             bgm.duck(true)
@@ -1763,10 +1858,25 @@
      unlock() 的第一次手势 —— 同一份代码，两种宿主都不用特判。 */
   bgm.prepare()
   bgm.start()
+  /* 全局输入监听统一登记：重播 / 收尾时要能摘掉，否则旧实例的解锁和跳过
+     会挂在新一轮的画面上，按一次键就把新一轮提前放行。 */
+  var globalOff = []
+  function onWin(target, type, fn, opts) {
+    target.addEventListener(type, fn, opts)
+    globalOff.push(function () { target.removeEventListener(type, fn, opts) })
+  }
   ;(function wireSound() {
     voice.load()
     if (voice.supported && typeof window.speechSynthesis.addEventListener === 'function') {
-      try { window.speechSynthesis.addEventListener('voiceschanged', function () { voice.load() }) } catch (e) {}
+      /* speechSynthesis 是全局单例，监听挂在它身上会跨模块实例存活 ——
+         重播多轮后会叠一堆旧闭包的 voiceschanged，收尾时一并摘掉。 */
+      try {
+        var onVoices = function () { voice.load() }
+        window.speechSynthesis.addEventListener('voiceschanged', onVoices)
+        globalOff.push(function () {
+          try { window.speechSynthesis.removeEventListener('voiceschanged', onVoices) } catch (e) {}
+        })
+      } catch (e) {}
     }
     var unlocked = false
     function unlock() {
@@ -1778,9 +1888,9 @@
       document.removeEventListener('keydown', unlock, true)
       document.removeEventListener('touchstart', unlock, true)
     }
-    document.addEventListener('pointerdown', unlock, true)
-    document.addEventListener('keydown', unlock, true)
-    document.addEventListener('touchstart', unlock, true)
+    onWin(document, 'pointerdown', unlock, true)
+    onWin(document, 'keydown', unlock, true)
+    onWin(document, 'touchstart', unlock, true)
   })()
 
   /* ── 时间线 ───────────────────────────────────────────────────────────── */
@@ -2073,18 +2183,38 @@
       .then(function () { return finish() })
   }
 
-  function finish() {
-    if (finished) return
+  /* 收掉**当前这一轮**的全部运行期资源，但不写播放标记、不派发 done、不碰 root。
+     finish()（自然揭幕 + 跳过）和 injectSelf()（重播）都走它，只是 finish 之后
+     还会做"这一轮结束了"的那一套（落盘标记 / 摘根节点 / done 事件）。
+     幂等：重复调用不会重复停表、不会重复派发。
+     置 finished 是必须的 —— 旧时间线里还在跑的 Promise 链看到它会自行停止，
+     否则旧一轮的语音/定时器会越过 teardown 继续排进队列。 */
+  function teardown() {
     finished = true
+    skipped = true
+    if (failsafeTimer) { clearTimeout(failsafeTimer); failsafeTimer = null }
     releaseAll()
     stopHex()
-    voice.stop()
-    /* 跳过（Esc / SKIP）走的是这条路，没有上面的 1700ms 前摇，这里兜 900ms；
-       正常揭幕时前面已经 stop 过，这一句会被幂等忽略。 */
-    bgm.stop(900)
+    voice.stop()        /* speechSynthesis：TTS 路径 */
+    audio.stopAll()     /* 真声素材的 WebAudio BufferSource 不受 cancel() 影响 */
     if (clockTimer) { clearInterval(clockTimer); clockTimer = null }
     if (ui.traceTimer) { clearInterval(ui.traceTimer); ui.traceTimer = null }
     stopField()
+    /* 旧一轮挂在 document 上的解锁 / Esc 监听必须摘掉：
+       不摘的话，新一轮里的第一次按键会被旧监听当成"旧一轮的确认/跳过"，
+       把新画面提前放行。 */
+    for (var i = 0; i < globalOff.length; i++) { try { globalOff[i]() } catch (e) { /* noop */ } }
+    globalOff.length = 0
+  }
+
+  function finish() {
+    if (finished) return
+    /* done 事件只在这一轮第一次真正结束时派发一次 ——
+       跳过和自然揭幕可能都调到 finish，重复派发会让宿主的收尾逻辑跑两遍。 */
+    teardown()
+    /* 跳过（Esc / SKIP）走的是这条路，没有上面的 1700ms 前摇，这里兜 900ms；
+       正常揭幕时前面已经 stop 过，这一句会被幂等忽略。 */
+    bgm.stop(900)
     try {
       if (C.mode === 'session') window.sessionStorage.setItem('dsh-startup-screen:shown', '1')
       if (C.mode === 'daily') {
@@ -2105,16 +2235,17 @@
   }
 
   function requestSkip() {
-    if (skipped || finished) return
-    skipped = true
-    releaseAll()
+    /* 跳过和自然揭幕都归 finish；这里不再另置 skipped / 调 releaseAll，
+       避免重复收尾。finish 自身幂等，重复跳过不重复写标记 / 派发 done。 */
     finish()
   }
 
   if (C.allowSkip && ui.skip) {
     ui.skip.hidden = false
     ui.skip.addEventListener('click', function (e) { e.stopPropagation(); requestSkip() })
-    document.addEventListener('keydown', function (e) {
+    /* Esc 是 document 级监听：重播/收尾必须能摘掉，否则旧监听会让新一轮
+       的第一次 Esc 立刻跳过。 */
+    onWin(document, 'keydown', function (e) {
       if (e.key === 'Escape') requestSkip()
     })
   } else if (ui.skip) {

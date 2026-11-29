@@ -27,6 +27,21 @@ function check(label, ok, extra) {
 }
 
 /* ── 最小 DOM 桩 ─────────────────────────────────────────────────────────── */
+/* createElement('audio') 会用到这几个成员；记录调用来断言 BGM 被真正停掉。 */
+function makeAudio() {
+  const a = {
+    tagName: 'audio', src: '', loop: false, preload: '', volume: 1,
+    _paused: true, _playCalls: 0, _pauseCalls: 0, _removeSrcCalls: 0, _loadCalls: 0,
+    play() { this._paused = false; this._playCalls++; return Promise.resolve() },
+    pause() { this._paused = true; this._pauseCalls++ },
+    removeAttribute(name) { if (name === 'src') { this.src = ''; this._removeSrcCalls++ } },
+    load() { this._loadCalls++ },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  return a
+}
+
 function makeEl(tag) {
   const el = {
     tagName: tag,
@@ -44,8 +59,13 @@ function makeEl(tag) {
     removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c },
     setAttribute() {},
     getAttribute() { return null },
-    addEventListener() {},
-    removeEventListener() {},
+    /* 记录监听器：本项目要断言"跳过 / 重播后旧监听被摘掉" */
+    _listeners: [],
+    addEventListener(type, fn) { this._listeners.push({ type, fn }) },
+    removeEventListener(type, fn) {
+      const i = this._listeners.findIndex((x) => x.type === type && x.fn === fn)
+      if (i >= 0) this._listeners.splice(i, 1)
+    },
     dispatchEvent() {},
     animate() { return { cancel() {}, finish() {} } },
     getTotalLength() { return 120 },
@@ -53,6 +73,19 @@ function makeEl(tag) {
     querySelectorAll() { return [] },
     focus() {},
     contains() { return false },
+    /* Canvas 光场：只要 getContext 返回一个能接受绘图调用的对象即可，
+       测试不比对像素，但需要 startField 真的把句柄挂到全局。 */
+    getContext() {
+      const noop = () => {}
+      return {
+        setTransform: noop, clearRect: noop, fillRect: noop, beginPath: noop,
+        moveTo: noop, lineTo: noop, bezierCurveTo: noop, arc: noop,
+        fill: noop, stroke: noop,
+        createLinearGradient() { return { addColorStop: noop } },
+        globalAlpha: 1, globalCompositeOperation: '', fillStyle: '', strokeStyle: '',
+        lineWidth: 1, lineCap: '',
+      }
+    },
   }
   Object.defineProperty(el, 'className', {
     get() { return el._cls },
@@ -140,12 +173,25 @@ function run(withSpeech, cfgOverride) {
     getElementById: (id) => (id === 'dsh-startup-root' ? root : null),
     createElement: (t) => makeEl(t),
     createElementNS: (_ns, t) => makeEl(t),
+    /* typeIn 用 createDocumentFragment + createTextNode 拼逐字 span；
+       缺了它们 stepLoop 第一步就抛异常 → 整条时间线被 catch 到 finish()，
+       测试就永远走不到 waitAction（这正是本条覆盖要守的路径）。 */
+    createDocumentFragment: () => makeEl('#fragment'),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t == null ? '' : String(t) }),
     querySelector: () => null,
-    addEventListener() {},
-    removeEventListener() {},
+    _listeners: [],
+    addEventListener(type, fn, opts) { this._listeners.push({ type, fn, opts }) },
+    removeEventListener(type, fn, opts) {
+      const i = this._listeners.findIndex((x) => x.type === type && x.fn === fn)
+      if (i >= 0) this._listeners.splice(i, 1)
+    },
   }
+  const audioEls = []
+  const realCreateElement = documentStub.createElement
+  documentStub.createElement = (t) => (t === 'audio' ? (() => { const a = makeAudio(); audioEls.push(a); return a })() : realCreateElement(t))
 
   const timers = []
+  const rafQueue = []
   const windowStub = {
     __DSH_STARTUP__: {
       enabled: true, mode: 'always', theme: 'light', speed: 1,
@@ -174,7 +220,9 @@ function run(withSpeech, cfgOverride) {
     addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
     sessionStorage: { getItem: () => null, setItem() {} },
     localStorage: { getItem: () => null, setItem() {} },
-    requestAnimationFrame: (fn) => { fn(); return 1 },
+    /* 光场的 frame() 会再次 rAF：桩只登记不立即执行，避免同步自递归；
+       startField 的 resize + draw(0, true) 仍然同步跑完，句柄照常挂到全局。 */
+    requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length },
     cancelAnimationFrame() {},
     /* 小延时同步执行 —— voiceLead 是 240ms，不这样做 line() 永远开不了口；
        大延时（动画时间线）照旧入队，测试保持同步可控 */
@@ -186,7 +234,18 @@ function run(withSpeech, cfgOverride) {
     clearTimeout() {},
     setInterval: () => 1,
     clearInterval() {},
-    CustomEvent: function (t) { this.type = t },
+    CustomEvent: function (t) { this.type = t; this.detail = undefined },
+  }
+  windowStub._listeners = []
+  windowStub.addEventListener = function (type, fn) { this._listeners.push({ type, fn }) }
+  windowStub.removeEventListener = function (type, fn) {
+    const i = this._listeners.findIndex((x) => x.type === type && x.fn === fn)
+    if (i >= 0) this._listeners.splice(i, 1)
+  }
+  /* done 事件计数：断言 finish() 幂等时用到 */
+  windowStub.dispatchEvent = function (ev) {
+    if (ev && ev.type === 'dsh-startup:done') windowStub.__doneCount = (windowStub.__doneCount || 0) + 1
+    return true
   }
   if (withSpeech) {
     windowStub.speechSynthesis = makeSpeech()
@@ -214,9 +273,12 @@ function run(withSpeech, cfgOverride) {
   }
   sandbox.globalThis = sandbox
   sandbox.self = sandbox
+  /* splash.js 用的是裸 CustomEvent（浏览器里是全局），沙箱里要显式给 */
+  sandbox.CustomEvent = windowStub.CustomEvent
 
   /* 配置覆盖必须在跑脚本之前生效 —— splash.js 只在加载时读一次配置 */
   Object.assign(windowStub.__DSH_STARTUP__, cfgOverride || {})
+  windowStub.__doneCount = 0   /* 每次 run 重置，断言 finish 幂等时用 */
 
   vm.createContext(sandbox)
   const src = fs.readFileSync(BUNDLE, 'utf8')
@@ -226,7 +288,7 @@ function run(withSpeech, cfgOverride) {
   } catch (e) {
     thrown = e
   }
-  return { windowStub, root, head, timers, thrown, markup: MARKUP, sandbox, spoken }
+  return { windowStub, root, head, timers, thrown, markup: MARKUP, sandbox, spoken, documentStub, audioEls }
 }
 
 /* ── 开跑 ───────────────────────────────────────────────────────────────── */
@@ -329,7 +391,7 @@ console.log('\n[9] 背景音乐轨（1.2.0 新增 / 1.2.1 改为一开场即播�
   check('bgm 元素循环播放（用户磨蹭多久都不怕断）', /el\.loop = true/.test(src))
   check('bgm 素材名固定为 bgm', /assetUrl\('bgm'\)/.test(src))
   check('模块初始化就 prepare + 起播，不等任何点击', /bgm\.prepare\(\)\s*\n\s*bgm\.start\(\)/.test(src))
-  check('自动播放被拦时复位，留给手势兜底重试', /started = false[\s\S]{0,320}el\.pause\(\)/.test(src))
+  check('自动播放被拦时复位，留给手势兜底重试', /p\.catch\(function \(\) \{[\s\S]{0,320}started = false[\s\S]{0,320}node0\.pause\(\)/.test(src))
   check('手势兜底仍在（web profile 用）', /voice\.unlock\(\)\s*\n\s*bgm\.start\(\)/.test(src))
   check('真声素材：播报前闪避一次', /bgm\.duck\(true\)[\s\S]{0,200}playAssetAndWait/.test(src))
   check('真声素材：播完收闪避', /playAssetAndWait[\s\S]{0,200}bgm\.duck\(false\)/.test(src))
@@ -361,9 +423,9 @@ console.log('\n[10] 1.2.2 版式与质感修正')
   check('状态字与副标题加了底板色护城河', /\.dsu-status,\n\.dsu-sub-en \{[^}]*text-shadow/.test(cssCode))
 
   /* ③ BGM 淡出被 finished 掐断 —— 1.2.1 实机"秒断"的根因 */
-  check('淡出斜坡不再被 finished 掐断', /!el \|\| \(stopping && want > 0\)/.test(src))
+  check('淡出斜坡仍只拒绝"往上抬"，不被 finished 掐断', /\(stopping && want > 0\)/.test(src))
   check('揭幕从"镜头后撤"起就淡出（1700ms）', /bgm\.stop\(1700\)/.test(src))
-  check('stop() 幂等，跳过路径重复调用不重启淡出', /if \(!started \|\| !el \|\| stopping\) return/.test(src))
+  check('stop() 幂等，重复调用不重启淡出', /stop: function \(ms\) \{\s*\n\s*var wait = ms == null \? 900 : ms\s*\n[\s\S]{0,80}if \(stopping\)/.test(src))
 
   /* ④ 质感层 */
   check('底板有拉丝纹理层', /--dsu-brush: url\("data:image\/svg\+xml/.test(cssCode))
@@ -378,7 +440,7 @@ console.log('\n[10] 1.2.2 版式与质感修正')
   check('拉丝不再用规则条纹（1.3.1 起改随机 turbulence）', !/repeating-linear-gradient\(90deg,\s*rgba\(0, 0, 0, 0\) 0px/.test(cssCode))
   check('中文字面优先 Noto Sans SC / 思源黑体系', /--dsu-zh: "Noto Sans SC", "Source Han Sans SC"/.test(cssCode))
   check('重播时先收掉旧实例的 BGM（否则两轨叠放）', /try \{ bgm\.stop\(0\) \}/.test(src))
-  check('重播时也掐掉旧实例的语音', /try \{ voice\.stop\(\) \}/.test(src))
+  check('重播时也掐掉旧实例的语音（teardown 统一收）', /function teardown\(\)[\s\S]{0,320}voice\.stop\(\)/.test(src))
 }
 
 console.log('\n[11] 1.3.0 批次 1：机械感动效')
@@ -551,6 +613,104 @@ console.log('\n[15] 1.6.0 活体光场与文字清晰度')
   check('自检面板只切右上角，不裁左侧文字', /clip-path: polygon\(0 0, calc\(100% - 14px\) 0, 100% 14px, 100% 100%, 0 100%\)/.test(cssCode))
 }
 
+console.log('\n[16] 重播 / 跳过 / 揭幕的资源收尾（1.6.2）')
+{
+  const src = fs.readFileSync(BUNDLE, 'utf8')
+
+  /* ── 静态断言：结构上确实存在这些收尾路径 ── */
+  check('新增集中收尾 teardown()', /function teardown\(\)/.test(src))
+  check('teardown 置 finished 阻止旧时间线继续', /function teardown\(\) \{\s*\n\s*finished = true/.test(src))
+  check('teardown 停语音（speechSynthesis）', /function teardown\(\)[\s\S]{0,240}voice\.stop\(\)/.test(src))
+  check('teardown 停真声素材（audio.stopAll）', /function teardown\(\)[\s\S]{0,240}audio\.stopAll\(\)/.test(src))
+  check('teardown 停光场', /function teardown\(\)[\s\S]{0,520}stopField\(\)/.test(src))
+  check('teardown 停轨迹计时器', /function teardown\(\)[\s\S]{0,520}clearInterval\(ui\.traceTimer\)/.test(src))
+  check('teardown 摘掉全局监听', /function teardown\(\)[\s\S]{0,720}globalOff\[i\]\(\)/.test(src))
+  check('finish 幂等（已结束直接返回）', /function finish\(\) \{\s*\n\s*if \(finished\) return/.test(src))
+  check('requestSkip 统一走 finish（不再重复收尾）', /function requestSkip\(\) \{[\s\S]{0,200}finish\(\)/.test(src))
+  check('fieldHandle 声明早于 startField（否则被重置为 null）', src.indexOf('var fieldHandle = null') < src.indexOf('\n  startField()'))
+  check('光场 stop 清空全局引用', /window\.__DSH_STARTUP_FIELD__ === handle\) window\.__DSH_STARTUP_FIELD__ = null/.test(src))
+  check('BGM stop 会释放元素引用（el = null）', /stop: function \(ms\)[\s\S]{0,900}\n\s*el = null/.test(src))
+  check('BGM stop 淡出结束清斜坡定时器', /stop: function \(ms\)[\s\S]{0,1400}clearInterval\(timer\)/.test(src))
+
+  /* ── 运行时断言：真的能观察到收尾 ── */
+
+  /* 光场：注入后应暴露新句柄，finish 后全局引用被清空 */
+  r = run(true)
+  const field1 = r.windowStub.__DSH_STARTUP_FIELD__
+  check('初始化后 __DSH_STARTUP_FIELD__ 是有效句柄', !!field1 && typeof field1.stop === 'function' && field1.stopped === false)
+  r.windowStub.__DSH_STARTUP_API__.finish()
+  check('finish 后全局句柄被清空', r.windowStub.__DSH_STARTUP_FIELD__ === null, String(r.windowStub.__DSH_STARTUP_FIELD__))
+  check('旧句柄自身标记 stopped', field1.stopped === true)
+
+  /* BGM：初始化建了 audio 元素；重播路径 stop(0) 立刻 pause + 摘 src */
+  r = run(true)
+  check('初始化建了 BGM audio 元素', r.audioEls.length >= 1, String(r.audioEls.length))
+  const oldAudio = r.audioEls[0]
+  r.windowStub.__DSH_STARTUP_API__.replay()
+  check('重播后旧 BGM 元素已 pause', oldAudio._paused === true)
+  check('重播后旧 BGM 元素已摘 src（不再持有媒体）', oldAudio._removeSrcCalls >= 1)
+
+  /* 上一轮正在淡出（揭幕 stop(1700) 尚未到点）时用户点重播：
+     旧元素必须被立刻收干净，不能等淡出自然结束。 */
+  {
+    let rr = null
+    try { rr = run(true, { requireInteraction: false }) } catch (e) { rr = null }
+    if (rr) {
+      const bgmAudio = rr.audioEls[0]
+      rr.windowStub.__DSH_STARTUP_API__.finish()      /* 进入 900ms 淡出 */
+      check('揭幕时 BGM 尚未立即 pause（还在淡出）', bgmAudio._paused === false)
+      rr.windowStub.__DSH_STARTUP_API__.replay()      /* 重播：stop(0) 强制收 */
+      check('淡出中重播 → 旧 BGM 立刻 pause', bgmAudio._paused === true)
+      check('淡出中重播 → 旧 BGM 立刻摘 src', bgmAudio._removeSrcCalls >= 1)
+    }
+  }
+
+  /* 跳过 / 揭幕幂等：done 事件只派发一次 */
+  r = run(true)
+  const api = r.windowStub.__DSH_STARTUP_API__
+  r.windowStub.__doneCount = 0
+  api.skip()
+  api.skip()
+  api.finish()
+  /* 大延时（900ms 移除根节点 + 派发 done）在桩里是入队的，手动跑掉 */
+  for (const t of r.timers) { if (t.ms >= 600) { try { t.fn() } catch (e) {} } }
+  check('重复 skip/finish 只派发一次 done', r.windowStub.__doneCount === 1, String(r.windowStub.__doneCount))
+
+  /* 跳过时语音被 cancel */
+  r = run(true)
+  r.windowStub.speechSynthesis.cancelCalls = 0
+  r.windowStub.__DSH_STARTUP_API__.skip()
+  check('跳过时掐断语音（cancel 1 次）', r.windowStub.speechSynthesis.cancelCalls === 1, String(r.windowStub.speechSynthesis.cancelCalls))
+
+  /* 等待确认时跳过：旧监听必须被摘掉，不能在新一轮提前放行 */
+  r = run(true)
+  const escBefore = r.documentStub._listeners.filter((x) => x.type === 'keydown').length
+  r.windowStub.__DSH_STARTUP_API__.skip()
+  const escAfter = r.documentStub._listeners.filter((x) => x.type === 'keydown').length
+  check('跳过/揭幕后 document keydown 监听被摘（不留旧监听）', escAfter < escBefore || escAfter === 0, escBefore + ' → ' + escAfter)
+
+  /* 真正跑到 waitAction（前两步等待确认）再跳过：那时 btn/action/document 上都挂了
+     确认监听，跳过必须把它们全部摘掉 —— 否则新一轮第一次按键会被旧监听提前放行。
+     时间线是 Promise 链，桩里 setTimeout 只入队，所以一边 flush microtask 一边把
+     入队的 timer 按顺序跑掉，才能真的推进到等待确认那一步。 */
+  r = run(true)
+  const keydownBase = r.documentStub._listeners.filter((x) => x.type === 'keydown').length
+  let reached = false
+  for (let i = 0; i < 200; i++) {
+    /* 让 Promise 链的 .then 跑起来（sandbox 的 timer 不会自动触发） */
+    await new Promise((res) => setImmediate(res))
+    const keydownNow = r.documentStub._listeners.filter((x) => x.type === 'keydown').length
+    /* waitAction 会再挂一条 Enter/Space 的 keydown；Esc/unlock 是初始化就有的 */
+    if (keydownNow > keydownBase) { reached = true; break }
+    if (!r.timers.length) { await new Promise((res) => setImmediate(res)); if (!r.timers.length) break }
+    const t = r.timers.shift()
+    try { t.fn() } catch (e) {}
+  }
+  check('时间线能推进到等待用户确认（多挂了确认监听）', reached)
+  r.windowStub.__DSH_STARTUP_API__.skip()
+  const keydownEnd = r.documentStub._listeners.filter((x) => x.type === 'keydown').length
+  check('跳过时把等待确认的键盘监听全部摘掉', keydownEnd === 0, String(keydownEnd))
+}
 console.log('\n============================')
 console.log(`  通过 ${pass} / 失败 ${fail}`)
 console.log('============================\n')

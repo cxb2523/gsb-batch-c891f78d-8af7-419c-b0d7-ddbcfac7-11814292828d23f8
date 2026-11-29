@@ -5,9 +5,9 @@
 DeepSeek Harness 的开机启动动画插件：**黑幕标识 → 过曝洗白 → 暖白档案底板 →
 五步访问授权 → 色散故障揭幕**。不是播片，每一步都能交互、能跳过、能改文案。
 
-当前版本 **1.6.1**：完整素材开源版——原片台词、界面音效与循环 BGM 随仓库与
-Release 完整发布，安装后即是完整观感。1.6.0 的中文 500 字重与实时 Canvas
-光场（星尘 / 贝塞尔流光 / 数据雨 / 底部水线）保持不变。
+当前版本 **1.6.2**：在完整素材开源版基础上修掉"重播 / 跳过 / 揭幕后声源与光场
+收不干净"的问题——背景音乐不再叠放、语音不再继续念、Canvas 光场在退出时真正停下，
+重播只保留新一轮。
 
 | 暗色 | 浅色 |
 |---|---|
@@ -39,7 +39,7 @@ Release 完整发布，安装后即是完整观感。1.6.0 的中文 500 字重�
 3. 安装并重启：
 
 ```bash
-dsh plugin --profile desktop add ./dsh-startup-screen-1.6.1.tgz
+dsh plugin --profile desktop add ./dsh-startup-screen-1.6.2.tgz
 dsh plugin --profile desktop list
 ```
 

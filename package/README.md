@@ -45,7 +45,7 @@ DeepSeek Harness 的启动界面与启动动画插件。
 ## 安装
 
 ```bash
-dsh plugin --profile web add ./dsh-startup-screen-1.6.1.tgz
+dsh plugin --profile web add ./dsh-startup-screen-1.6.2.tgz
 ```
 
 Windows 上也可以解压 release 压缩包后**双击「安装.cmd」**，脚本会自动完成同样的操作。
