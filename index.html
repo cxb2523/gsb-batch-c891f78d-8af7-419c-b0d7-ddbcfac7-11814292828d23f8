@@ -597,6 +597,10 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
   var curI = -1, doneT = 0;                       // stroke under the brush, how much of it is laid
   var dx0 = 1e9, dy0 = 1e9, dx1 = -1, dy1 = -1;   // dirty rect
   var rect = { left: 0, top: 0, k: 1 }, compactNow = false;
+  // While a rebuilt canvas is being filled back in, the visible painting position
+  // (pos/curI/doneT) must not move. repaintTo is the separate catch-up target and
+  // rpI its cursor; repaintTo >= 0 until the new canvas has fully caught up.
+  var repaintTo = -1, rpI = 0;
 
   function layout() {
     var vw = innerWidth, vh = innerHeight, compact = vw / vh < 1.3;
@@ -612,20 +616,70 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
     if (!S || want > S * 1.12 || want < S * 0.5) build(want);
     sizeAux();
   }
+  // Reset only the pixels of the current canvas to bare gesso. Never touches the
+  // visible position (pos/curI/doneT); callers that want a true restart do that
+  // explicitly, so a resize rebuild can keep the painting where it was.
+  function resetCanvas() {
+    for (var i = 0, n = PW * PH * 3; i < n; i += 3) { C[i] = GESSO[0]; C[i + 1] = GESSO[1]; C[i + 2] = GESSO[2]; }
+    Hb.fill(0);
+    dx0 = 0; dy0 = 0; dx1 = PW; dy1 = PH;
+  }
   function build(scale) {
-    var keep = seekTo >= 0 ? seekTo : pos;
+    // Keep the exact visible position — whole strokes plus the fraction of the
+    // stroke under the brush — and refill the new canvas up to it off a separate
+    // cursor, so pos never rolls back to 0 and never jumps to the end. If a seek is
+    // already in flight, the catch-up runs on to its target as well, so a rebuild
+    // landing mid-seek never strands the new canvas short of its destination.
+    var keep = pos, target = seekTo > keep ? seekTo : keep;
     S = scale; B = Brush(W, H, S); PW = B.PW; PH = B.PH;
     cv.width = PW; cv.height = PH;
     C = new Float32Array(PW * PH * 3); Hb = new Float32Array(PW * PH);
     img = ctx.createImageData(PW, PH); px8 = img.data;
     for (var i = 3; i < px8.length; i += 4) px8[i] = 255;
-    wipe();
-    if (keep > 0) seekTo = keep;
+    resetCanvas();
+    if (target > 0) { repaintTo = target; rpI = 0; }
+    invalidateLoupe();                            // old view key / job belong to the old density
+    anchorPalette(performance.now());             // keep the colour on the brush in step with curI
   }
   function wipe() {
-    for (var i = 0, n = PW * PH * 3; i < n; i += 3) { C[i] = GESSO[0]; C[i + 1] = GESSO[1]; C[i + 2] = GESSO[2]; }
-    Hb.fill(0);
-    pos = 0; curI = -1; doneT = 0; dx0 = 0; dy0 = 0; dx1 = PW; dy1 = PH;
+    resetCanvas();
+    pos = 0; curI = -1; doneT = 0; seekTo = -1; repaintTo = -1; rpI = 0;
+  }
+  // Fill a freshly rebuilt canvas, bounded by a time budget so a big rebuild cannot
+  // freeze the page. rpI walks the strokes on its own. Until it reaches the frozen
+  // visible position pos, the visible state is held. From pos onward it only
+  // continues because a seek was in flight at rebuild time; there pos is allowed to
+  // follow rpI under the normal seek accounting. Either way every stroke is laid
+  // exactly once, in order, on the new canvas.
+  function repaintStep(budget) {
+    if (repaintTo < 0) return;
+    var t0 = performance.now(), n = 0;
+    // An in-flight seek lets the visible position keep moving once the new canvas
+    // has been filled up to where pos was frozen. Without one, pos is held at its
+    // preserved value for the whole catch-up.
+    var mayMove = seekTo >= 0;
+    while (rpI < repaintTo) {
+      var i = Math.floor(rpI), f = rpI - i, e = repaintTo < i + 1 ? repaintTo - i : 1;
+      if (e < 1 && e - f < 1e-6) break;        // nothing worth a paint call
+      var tB = e >= 1 ? 1 : e;
+      paintPart(i, f, tB);
+      rpI = e >= 1 ? i + 1 : i + e;
+      // Mirror advance()'s cursor bookkeeping so the visible position, if it follows
+      // an in-flight seek, always reports the stroke and fraction actually painted.
+      if (mayMove && rpI > pos) {
+        pos = rpI;
+        if (i !== curI) { curI = i; doneT = 0; }
+        doneT = e >= 1 ? 1 : tB;
+      }
+      if ((SW[i] > 8 || (++n & 31) === 0) && performance.now() - t0 > budget) return;
+    }
+    if (rpI >= repaintTo - 1e-9) {
+      repaintTo = -1;
+      // Re-sync the paint cursor to the (unchanged) visible position.
+      curI = pos > 0 ? Math.floor(pos) : -1; doneT = pos > 0 ? pos - Math.floor(pos) : 0;
+      if (seekTo >= 0 && pos >= seekTo - 1e-6) { clock = inv(pos); seekTo = -1; }
+      anchorPalette(performance.now());
+    }
   }
   // float canvas -> screen. With raking light on, the paint's relief is lit
   // from the upper left; the colours underneath are never changed by it.
@@ -744,6 +798,11 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
   var LP = 0, limg, lpx, Bz, Cz;
   var lp = { cx: 300, cy: 240, zi: 6, key: '', keyT: 0, job: null, sharp: false, cap: '' };
   var mouse = { on: false, wx: 0, wy: 0 };
+  // Forget everything tied to the old panel resolution: the cached view key, any
+  // half-finished repaint job and the "sharp" flag. The next still frame re-keys
+  // the view and starts a fresh repaint at the new scale, so a loupe can never
+  // finish a job that was rasterising for the old pixel density.
+  function invalidateLoupe() { lp.key = ''; lp.keyT = 0; lp.job = null; lp.sharp = false; }
   function loupeBilinear(cx, cy, half) {
     var step = 2 * half / LP, x0w = cx - half, y0w = cy - half, k = 0;
     for (var iy = 0; iy < LP; iy++) {
@@ -801,7 +860,7 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
     var half = 296 / zoom / DISP / 2, cap;
     var zs = '×' + (zoom >= 10 ? zoom.toFixed(0) : zoom.toFixed(1).replace('.0', ''));
     if (!still) {
-      lp.key = ''; lp.job = null; lp.sharp = false;
+      invalidateLoupe();
       loupeBilinear(lp.cx, lp.cy, half);
       cap = inspect ? zs + ' · live pixels — pause to repaint this spot from the strokes' : zs + ' · following the brush';
     } else {
@@ -922,6 +981,20 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
   }
   var chip = $('chip'), capText = document.createTextNode('');
   $('palCap').appendChild(capText);
+  // Force the palette, chip and rack brush onto the colour of the stroke currently
+  // under the brush. A canvas rebuild keeps curI but replays no colour changes, so
+  // without this the palette could keep a pre-rebuild stroke's colour on display.
+  function anchorPalette(now) {
+    if (pos >= N || curI < 0) return;
+    var r = SC[curI * 3], g = SC[curI * 3 + 1], b = SC[curI * 3 + 2];
+    mix.last = [r, g, b]; mix.lastT = now;
+    var best = 0, bd = 1e9;
+    PAL.forEach(function (p, k) { var e = (p.r - r) * (p.r - r) + (p.g - g) * (p.g - g) + (p.b - b) * (p.b - b); if (e < bd) { bd = e; best = k; } });
+    mix.active = best; mix.dirty = true;
+    drawRow(phaseOf(pos), [r, g, b]);
+    chip.style.backgroundColor = hex(r, g, b); chip.style.display = 'inline-block';
+    capText.nodeValue = 'on the brush ' + hex(r, g, b) + ' \u00b7 nearest pigment: ' + pigment(r, g, b);
+  }
   function paletteFrame(now) {
     if (pos >= N) {                             // brush is down: nothing is "on the brush" any more
       if (mix.active >= 0) { mix.active = -1; mix.last = [-99, -99, -99]; mix.dirty = true; chip.style.display = 'none'; capText.nodeValue = PAL.length + ' pigments, ' + fmt(N) + ' strokes'; }
@@ -979,7 +1052,7 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
       LP = n; lc.width = lc.height = n; limg = lg.createImageData(n, n); lpx = limg.data;
       for (var i = 3; i < lpx.length; i += 4) lpx[i] = 255;
       Bz = Brush(W, H, 1, { x: 0, y: 0, w: n, h: n }); Cz = new Float32Array(n * n * 3);
-      lp.key = ''; lp.job = null; lp.sharp = false;
+      invalidateLoupe();
     }
     var ps = clamp(U * dpr, 0.5, 3);
     if (ps !== PS) {
@@ -1071,7 +1144,13 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
   function frame(now) {
     var dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000)); last = now;
     var rate = 0, travel = 0, was = pos;
-    if (seekTo >= 0) {
+    if (repaintTo >= 0) {
+      // A rebuilt canvas is catching up. repaintStep walks its own cursor and only
+      // moves the visible pos once the canvas has reached it (to finish an in-flight
+      // seek); normal seek/play advance stays suspended so nothing paints twice.
+      repaintStep(SYNC ? 1e9 : 26);
+      rate = 2000;
+    } else if (seekTo >= 0) {
       advance(seekTo, SYNC ? 1e9 : 26, 0); rate = 2000;
       if (pos >= seekTo - 1e-6) { clock = inv(pos); seekTo = -1; }
     } else if (playing && pos < N) {
@@ -1082,7 +1161,7 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
       advance(tgt, 11, travel);
       if (pos < tgt - 0.5) clock = inv(pos);        // the brush sets the pace, not the clock
     }
-    var still = pos === was && seekTo < 0;
+    var still = pos === was && seekTo < 0 && repaintTo < 0;
     flush();
     brushFrame(dt, travel, rate);
     loupeFrame(dt, still && (pos >= N || !playing), now);
@@ -1135,8 +1214,64 @@ var STROKES = "XHIkw3b6+D4AAAACFIu/x23//wYLBwEDoVcRTKT///lNJwECeY56f3n//3svIxQDb
   window.__mona = {
     seek: seek, replay: replay, light: light,
     hover: function (wx, wy, zoom) { if (wx === undefined) { mouse.on = false; return; } mouse.on = true; mouse.wx = wx; mouse.wy = wy; if (zoom) lp.zi = zoom; },
-    state: function () { return { pos: pos, N: N, S: S, PW: PW, PH: PH, clock: clock, playing: playing, U: U, dpr: dpr, LP: LP, sharp: lp.sharp, lit: lit }; },
-    checksum: function () { var d = ctx.getImageData(0, 0, PW, PH).data, s = 0; for (var i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] * 3 + d[i + 2] * 7; return s; }
+    state: function () { return { pos: pos, N: N, S: S, PW: PW, PH: PH, clock: clock, playing: playing, U: U, dpr: dpr, LP: LP, sharp: lp.sharp, lit: lit, curI: curI, seekTo: seekTo, repaintTo: repaintTo, mixActive: mix.active, chipShown: chip.style.display === 'inline-block' }; },
+    checksum: function () { var d = ctx.getImageData(0, 0, PW, PH).data, s = 0; for (var i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] * 3 + d[i + 2] * 7; return s; },
+    // debug self-check: independently repaint the panel and (optionally) the loupe
+    // window with a fresh Brush and count pixels that differ from what is on screen.
+    selfcheck: function () {
+      flush();                                    // make the displayed pixels match the float canvas before reading
+      var whole = Math.floor(pos), frac = pos - whole, i, q, k;
+      // Replay exactly what the panel holds. Every whole stroke below the current
+      // position is always fully painted (advance never leaves a whole stroke half
+      // done), so they are repainted 0..1. Only a fractional position has a partial
+      // stroke: its painted length is doneT (during playback the first travel share
+      // is time in the air, so doneT — not the raw fraction — is on the panel).
+      var upto = whole, partT = frac > 0 ? doneT : 0;
+      function repaint(Br, Cc, to, part) {
+        for (i = 0; i < to; i++)
+          Br.paint(Cc, SX[i], SY[i], SA[i], SL[i], SW[i], SB[i], SO[i], i, SC[i * 3], SC[i * 3 + 1], SC[i * 3 + 2], 0, 1);
+        if (part > 0 && to < N)
+          Br.paint(Cc, SX[to], SY[to], SA[to], SL[to], SW[to], SB[to], SO[to], to,
+                   SC[to * 3], SC[to * 3 + 1], SC[to * 3 + 2], 0, part);
+      }
+      var B2 = Brush(W, H, S), C2 = new Float32Array(B2.PW * B2.PH * 3);
+      for (q = 0; q < B2.PW * B2.PH; q++) { C2[q * 3] = GESSO[0]; C2[q * 3 + 1] = GESSO[1]; C2[q * 3 + 2] = GESSO[2]; }
+      repaint(B2, C2, upto, partT);
+      var live = ctx.getImageData(0, 0, PW, PH).data, pd = 0, pm = 0;
+      for (q = 0, k = 0; q < C2.length; q += 3, k += 4) {
+        var dd = Math.abs(live[k] - C2[q]) + Math.abs(live[k + 1] - C2[q + 1]) + Math.abs(live[k + 2] - C2[q + 2]);
+        if (dd > 2) pd++; if (dd > pm) pm = dd;
+      }
+      var res = { panelDiff: pd, panelMax: pm, pos: pos, S: S };
+      // palette: the ringed pile / chip must be the colour of the stroke under the brush
+      if (pos < N && curI >= 0) {
+        var er = SC[curI * 3], eg = SC[curI * 3 + 1], eb = SC[curI * 3 + 2];
+        res.curI = curI; res.expectedChip = 'rgb(' + er + ', ' + eg + ', ' + eb + ')';
+        res.chipShown = chip.style.display === 'inline-block';
+        res.chipColor = chip.style.backgroundColor;
+        res.chipOk = res.chipShown && res.chipColor === res.expectedChip;
+      } else {
+        res.chipOk = chip.style.display === 'none';
+      }
+      if (lp.sharp && mouse.on) {
+        var n = LP, half = 296 / lp.zi / DISP / 2, Sz = LP / (2 * half);
+        var ox = Math.round((lp.cx - half) * Sz), oy = Math.round((lp.cy - half) * Sz);
+        var B3 = Brush(W, H, 1, { x: 0, y: 0, w: n, h: n }); B3.view(Sz, ox, oy);
+        var C3 = new Float32Array(n * n * 3);
+        for (q = 0; q < n * n; q++) { C3[q * 3] = GESSO[0]; C3[q * 3 + 1] = GESSO[1]; C3[q * 3 + 2] = GESSO[2]; }
+        repaint(B3, C3, upto, partT);
+        var ld = lg.getImageData(0, 0, n, n).data, ldiff = 0, lm = 0, checked = 0;
+        for (var y = 0, qq = 0, kk = 0; y < n; y++) for (var x = 0; x < n; x++, qq += 3, kk += 4) {
+          var wx = (ox + x + 0.5) / Sz, wy = (oy + y + 0.5) / Sz;
+          if (wx < 0 || wx >= W || wy < 0 || wy >= H) continue;
+          checked++;
+          var dl = Math.abs(ld[kk] - C3[qq]) + Math.abs(ld[kk + 1] - C3[qq + 1]) + Math.abs(ld[kk + 2] - C3[qq + 2]);
+          if (dl > 2) ldiff++; if (dl > lm) lm = dl;
+        }
+        res.loupeDiff = ldiff; res.loupeMax = lm; res.loupeChecked = checked; res.loupeSz = Sz;
+      }
+      return res;
+    }
   };
   requestAnimationFrame(frame);
 })();
