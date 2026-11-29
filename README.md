@@ -55,6 +55,28 @@ The piano can be played using your computer keyboard. The key mapping is shown o
 4. Keys turn green when played correctly
 5. Progress through the entire song at your own pace
 
+## Playback Sessions
+
+Song playback, Learn mode and recording playback are **mutually exclusive
+playback sessions**. At any moment at most one session is running, and starting
+a new one always fully cancels the previous one first — its timers are cleared,
+any still-sounding notes are released, and its key highlights / learn indicators
+are removed. This means it is safe to:
+
+- switch to another song while one is playing,
+- enter Learn mode while a song or a recording is playing,
+- leave Learn mode part-way through, or pick a different song while learning,
+- stop a recording playback by starting a song, or vice versa.
+
+When a song finishes naturally, or is stopped, the Play button, its disabled
+state, the "Now Playing" label and the current song selection all return to a
+consistent idle state. After leaving Learn mode or switching songs, the next-key
+indicator always points at the first playable note of the (new) song.
+
+For debugging, `window.EZPianoDebug` exposes the current session
+(`getSession()`), pending timer count, active notes and indicator counts, so you
+can verify from the browser console that nothing was left behind.
+
 ## Directory Structure
 
 - **/notes**: Contains all the song melody files
