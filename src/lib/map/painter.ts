@@ -69,10 +69,10 @@ export interface Inset {
 /** Each line's shut stretches, keyed by station pair */
 export type Closures = ReadonlyMap<LineId, Set<string>>;
 
-const FADED = 0.16;
+export const FADED = 0.16;
 // colour a shut stretch keeps, how strong its stripes are, and their size and gaps in widths
-const SHUT = 0.75;
-const STRIPED = 0.5;
+export const SHUT = 0.75;
+export const STRIPED = 0.5;
 const STRIPES = [0.4, 0.8];
 const RIVER_METRES = 230;
 // line widths back from a station that a bend starts, like the printed map's corners
@@ -90,6 +90,13 @@ const onPicked = (picked: Picked, lines: Iterable<LineId>) =>
 
 const lineAlpha = (focus: Focus, line: LineId) =>
   mix(focus, (picked) => (onPicked(picked, [line]) ? 1 : FADED));
+
+/**
+ * A shut stretch's own mark as a fraction of the line it sits on. Multiplying by the line's
+ * current alpha means the stripes and the faded track under them move together through a fade,
+ * instead of the stripes keeping a fixed opacity while the line fades around them.
+ */
+export const shutAlpha = (lineAlphaValue: number, by: number) => lineAlphaValue * by;
 
 const trainAlpha = (focus: Focus, line: LineId) =>
   mix(focus, (picked) => (onPicked(picked, [line]) ? 1 : focus.alone ? 0 : FADED));
@@ -301,11 +308,12 @@ function drawTracks(
     trace(false);
     ctx.stroke();
     if (!parts.some((part) => part.shut)) continue;
-    // a shut stretch fades back, with faint stripes across it
+    // a shut stretch fades back, with faint stripes across it; both scale off the same line
+    // alpha so they track the selection fade in lockstep with the rest of the line
     trace(true);
-    ctx.globalAlpha = alpha * SHUT;
+    ctx.globalAlpha = shutAlpha(alpha, SHUT);
     ctx.stroke();
-    ctx.globalAlpha = alpha * STRIPED;
+    ctx.globalAlpha = shutAlpha(alpha, STRIPED);
     ctx.strokeStyle = palette.paper;
     ctx.lineCap = 'butt';
     ctx.setLineDash(STRIPES.map((by) => Math.max(1, by * width)));

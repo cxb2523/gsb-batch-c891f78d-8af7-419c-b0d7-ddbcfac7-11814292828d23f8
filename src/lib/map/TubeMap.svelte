@@ -12,7 +12,6 @@
     paintNetwork,
     paintTrains,
     type Box,
-    type Closures,
     type Focus,
     type Hit,
     type Inset,
@@ -20,6 +19,13 @@
     type Palette
   } from './painter.js';
   import { readPalette } from './palette.js';
+  import {
+    closuresFromSnapshot,
+    fadeEased,
+    fadeProgress,
+    needsNetworkPaint,
+    samePicked
+  } from './frame.js';
   import { toScreen, toWorld, type View } from './view.js';
 
   export type Tap = { kind: 'train'; key: string } | { kind: 'station'; index: number } | null;
@@ -205,24 +211,23 @@
     dirty = true;
   });
 
-  const closed: Closures = $derived(
-    new Map(live.snapshot?.status.map(({ id, closed }) => [id, new Set(closed)]))
-  );
+  // shut stretches, keyed by line and station pair, rebuilt whenever a snapshot lands
+  const closed = $derived(closuresFromSnapshot(live.snapshot));
 
+  // closures get their own repaint signal, so an update repaints the network even when no view,
+  // palette or selection change has set dirty; it is cleared once the frame has been painted
+  let closuresChanged = $state(false);
   $effect(() => {
     void closed;
+    closuresChanged = true;
     dirty = true;
   });
 
   // picking lines fades the rest back rather than cutting
   let fading = { from: null as Focus['lines'], to: null as Focus['lines'], since: 0 };
-  const FADE_MS = 400;
-  // by what's in them, as the page makes a new set of the same lines whenever it looks again
-  const same = (a: Focus['lines'], b: Focus['lines']) =>
-    a === b || (a?.size === b?.size && [...(a ?? [])].every((line) => b?.has(line)));
 
   $effect(() => {
-    if (!same(focus.lines, fading.to)) {
+    if (!samePicked(focus.lines, fading.to)) {
       fading = { from: fading.to, to: focus.lines, since: performance.now() };
       outgoing = labels;
     }
@@ -231,8 +236,8 @@
   });
 
   const lensAt = (now: number): Focus => {
-    const progress = calm ? 1 : Math.min(1, (now - fading.since) / FADE_MS);
-    return { ...focus, previous: fading.from, fade: 1 - (1 - progress) ** 3 };
+    const progress = fadeProgress(now, fading.since, calm);
+    return { ...focus, previous: fading.from, fade: fadeEased(progress) };
   };
 
   // switching maps folds one into the other round the station in the middle, zooming as it
@@ -343,7 +348,7 @@
       const layout = layoutAt(now);
       const morphing = morph.pin !== null;
       // far out, trains crawl a pixel a second, so there's no need for 60 frames of it
-      const busy = dirty || morphing || lens.fade < 1 || focus.train !== null;
+      const busy = dirty || morphing || lens.fade < 1 || focus.train !== null || closuresChanged;
       const every = busy ? 0 : 1000 / clamp(v.k * 160, 12, 60);
       if (now - painted < every || !palette) return;
       const dt = Math.min(0.25, (now - last) / 1000);
@@ -367,10 +372,13 @@
         // the whole network repaints on every nudge, so ignore the sub-pixel ones
         if (Math.hypot(dx, dy) > 0.75) select(top).call(behaviour.translateBy, dx / v.k, dy / v.k);
       }
-      if (dirty || morphing || lens.fade < 1) {
+      // the fade, the map morph and incoming closures are decided together so they can't drift
+      // apart within one frame; the closure flag is cleared once this paint is on the canvas
+      if (needsNetworkPaint({ dirty, morphing, fade: lens.fade, closuresChanged })) {
         const network = paintNetwork(baseCtx, view(), layout, palette, lens, closed, inset);
         [stationHits, labels] = [network.hits, network.labels];
         dirty = false;
+        closuresChanged = false;
       }
       trainHits = paintTrains(
         topCtx,
