@@ -1,6 +1,6 @@
 import os
 from PyQt5.QtWidgets import QHBoxLayout, QWidget
-from ..runtimedata import downloaded_data, cancel_list, failed_downloads, downloads_status, download_queue
+from ..runtimedata import downloaded_data, cancel_list, failed_downloads, downloads_status, download_queue, cancelled
 from showinfm import show_in_file_manager
 
 
@@ -29,12 +29,18 @@ class DownloadActionsButtons(QWidget):
                 show_in_file_manager(os.path.abspath(downloaded_data[self.__id]['media_path']))
 
     def cancel_item(self):
+        # Record the cancellation for the worker and remember it so an m3u8
+        # playlist will not wait forever on this track.
         cancel_list[self.__id] = {}
+        cancelled.add(self.__id)
+        # A cancelled item must not be offered for a retry either.
+        failed_downloads.pop(self.__id, None)
         self.cancel_btn.hide()
+        self.remove_btn.hide()
 
     def retry_item(self):
         if self.__id in failed_downloads:
             downloads_status[self.__id]["status_label"].setText("Waiting")
             self.remove_btn.hide()
-            download_queue.put(failed_downloads[self.__id])
+            download_queue.put(failed_downloads.pop(self.__id))
             self.cancel_btn.show()

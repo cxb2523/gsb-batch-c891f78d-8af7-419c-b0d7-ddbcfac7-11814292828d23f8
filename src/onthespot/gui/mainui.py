@@ -13,7 +13,7 @@ from .dl_progressbtn import DownloadActionsButtons
 from .minidialog import MiniDialog
 from ..otsconfig import config
 from ..runtimedata import get_logger, download_queue, downloads_status, downloaded_data, failed_downloads, cancel_list, \
-    session_pool, thread_pool
+    session_pool, thread_pool, cancelled, unavailable
 from .thumb_listitem import LabelWithThumb
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
@@ -28,8 +28,13 @@ def dl_progress_update(data):
         if status is not None:
             if status.lower() in ['failed', 'cancelled', 'unavailable']:
                 downloads_status[media_id]["btn"]['cancel'].hide()
-                if status.lower() != "unavailable":
+                # Only genuinely failed downloads can be retried. A cancelled
+                # or unavailable track must not be offered for retry, as it
+                # would just fail (or be skipped) again.
+                if status.lower() == "failed":
                     downloads_status[media_id]["btn"]['retry'].show()
+                else:
+                    downloads_status[media_id]["btn"]['retry'].hide()
             if 'downloading' == status.lower():
                 downloads_status[media_id]["btn"]['cancel'].show()
                 downloads_status[media_id]["btn"]['retry'].hide()
@@ -56,6 +61,10 @@ def dl_progress_update(data):
 
 def retry_all_failed_downloads():
     for dl_id in list(failed_downloads.keys()):
+        if dl_id in cancelled:
+            # Do not retry tracks the user explicitly cancelled.
+            failed_downloads.pop(dl_id, None)
+            continue
         downloads_status[dl_id]["status_label"].setText("Waiting")
         downloads_status[dl_id]["btn"]['cancel'].show()
         downloads_status[dl_id]["btn"]['retry'].hide()
@@ -69,6 +78,8 @@ def cancel_all_downloads():
         try:
             if downloads_status[did]['progress_bar'].value() < 95 and did not in cancel_list:
                 cancel_list[did] = {}
+                cancelled.add(did)
+                failed_downloads.pop(did, None)
         except (KeyError, RuntimeError):
             logger.info(f'Cannot cancel media id: {did}, this might have been cleared')
 
@@ -268,6 +279,7 @@ class MainWindow(QMainWindow):
             if item['item_id'] in cancel_list:
                 logger.info(f'The media: "{item["item_title"]}" ({item["item_id"]}) was being cancelled, preventing cancellation !')
                 cancel_list.pop(item['item_id'])
+                cancelled.discard(item['item_id'])
             elif item['item_id'] in failed_downloads:
                 dl_id = item['item_id']
                 logger.info(f'The media: "{item["item_title"]}" ({item["item_id"]}) had failed to download, re-downloading ! !')
@@ -276,9 +288,33 @@ class MainWindow(QMainWindow):
                 downloads_status[dl_id]["btn"]['retry'].hide()
                 download_queue.put(failed_downloads[dl_id].copy())
                 failed_downloads.pop(dl_id)
+            elif item['item_id'] in cancelled or item['item_id'] in unavailable:
+                logger.info(f'The media: "{item["item_title"]}" ({item["item_id"]}) was cancelled or unavailable, enqueueing it again !')
+                downloads_status[item['item_id']]["status_label"].setText("Waiting")
+                downloads_status[item['item_id']]["btn"]['cancel'].show()
+                downloads_status[item['item_id']]["btn"]['retry'].hide()
+                downloads_status[item['item_id']]["btn"]['locate'].hide()
+                cancelled.discard(item['item_id'])
+                unavailable.discard(item['item_id'])
+                download_queue.put(
+                    {
+                        'media_type': item['dl_params']['media_type'],
+                        'media_id': item['item_id'],
+                        'extra_paths': item['dl_params']['extra_paths'],
+                        'force_album_format': config.get('playlist_track_force_album_dir'),
+                        'extra_path_as_root': item['dl_params']['extra_path_as_root'],
+                        'force_album_after_extra_path_as_root': item['dl_params']['force_album_after_extra_path_as_root'],
+                        'm3u_filename': '',
+                        'playlist_name': item['dl_params'].get('playlist_name', ''),
+                        'playlist_owner': item['dl_params'].get('playlist_owner', ''),
+                        'playlist_desc': item['dl_params'].get('playlist_desc', '')
+                    }
+                )
             else:
                 logger.info(f'The media: "{item["item_title"]}" ({item["item_id"]}) is already in queue and is being downloaded, ignoring.. !')
             return None
+        cancelled.discard(item['item_id'])
+        unavailable.discard(item['item_id'])
         pbar = QProgressBar()
         pbar.setValue(0)
         cancel_btn = QPushButton()

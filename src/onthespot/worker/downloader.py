@@ -12,10 +12,42 @@ from librespot.metadata import TrackId, EpisodeId
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from ..otsconfig import config
-from ..runtimedata import get_logger, cancel_list, failed_downloads, unavailable, session_pool
+from ..runtimedata import get_logger, cancel_list, failed_downloads, unavailable, session_pool, cancelled
 from ..utils.spotify import check_premium, get_song_info, convert_audio_format, set_music_thumbnail, set_audio_tags, \
     get_episode_info, get_track_lyrics
 from ..utils.utils import re_init_session
+
+
+def remove_quietly(path):
+    """Best effort removal of a file, ignoring a missing file or a locked one."""
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def conversion_temp_path(filename):
+    """Return the intermediate file name used by ``convert_audio_format``."""
+    base, _ = os.path.splitext(filename)
+    return os.path.join(os.path.dirname(filename), '.~' + os.path.basename(base) + '.ogg')
+
+
+def cleanup_download_files(filename):
+    """Remove the final file together with any partially written intermediate file.
+
+    A failed or cancelled download must not leave a half written file behind,
+    otherwise the next run would consider it as an already downloaded track and
+    skip it.
+    """
+    if not filename:
+        return
+    remove_quietly(filename)
+    remove_quietly(filename + '.part')
+    remove_quietly(conversion_temp_path(filename))
+
 
 
 class DownloadWorker(QObject):
@@ -40,7 +72,9 @@ class DownloadWorker(QObject):
             self.logger.info(f'The media : {trk_track_id_str} was cancelled !')
             self.progress.emit([trk_track_id_str, "Cancelled", [0, 100]])
             cancel_list.pop(trk_track_id_str)
-            failed_downloads[trk_track_id_str] = {}
+            # Remember the cancellation so the track is neither queued for a
+            # retry nor included in the m3u8 playlist being generated.
+            cancelled.add(trk_track_id_str)
             self.__last_cancelled = True
             return False
         skip_existing_file = True
@@ -112,6 +146,9 @@ class DownloadWorker(QObject):
                                         filename,
                                         f'{song_info["name"]} [{_artist} - {song_info["album_name"]}:{song_info["release_year"]}].f{config.get("media_format")}'])
                     self.logger.info(f"File already exists, Skipping download for track by id '{trk_track_id_str}'")
+                    # A file exists on disk, so a stale cancellation flag must
+                    # not keep it out of the playlist.
+                    cancelled.discard(trk_track_id_str)
                     self.__last_cancelled = True
                     return True
                 else:
@@ -122,19 +159,24 @@ class DownloadWorker(QObject):
                     stream = session.content_feeder().load(
                         track_id, VorbisOnlyAudioQuality(quality), False, None)
                     os.makedirs(os.path.dirname(filename), exist_ok=True)
+                    # Download into a temporary file first and only move it to
+                    # its final name once it is complete. That way a cancelled
+                    # or failed download can never be mistaken for an already
+                    # existing file on the next run.
+                    part_filename = filename + '.part'
                     total_size = stream.input_stream.size
                     downloaded = 0
                     _CHUNK_SIZE = chunk_size
                     fail = 0
-                    with open(filename, 'wb') as file:
+                    with open(part_filename, 'wb') as file:
                         while downloaded < total_size:
                             if trk_track_id_str in cancel_list:
                                 self.progress.emit([trk_track_id_str, "Cancelled", [0, 100]])
                                 cancel_list.pop(trk_track_id_str)
+                                cancelled.add(trk_track_id_str)
                                 self.__last_cancelled = True
-                                if os.path.exists(filename):
-                                    file.close()
-                                    os.remove(filename)
+                                file.close()
+                                cleanup_download_files(filename)
                                 return False
                             self.logger.debug(
                                 f"Reading chunk of {_CHUNK_SIZE} bytes from stream  track by id '{trk_track_id_str}'")
@@ -159,10 +201,22 @@ class DownloadWorker(QObject):
                                 self.progress.emit([trk_track_id_str, "RETRY " + str(fail + 1), None])
                                 self.logger.error(f"Max retries exceed for track by id '{trk_track_id_str}'")
                                 self.progress.emit([trk_track_id_str, "PD error. Will retry", None])
-                                if os.path.exists(filename):
-                                    os.remove(filename)
+                                file.close()
+                                cleanup_download_files(filename)
                                 return None
                             self.progress.emit([trk_track_id_str, None, [downloaded, total_size]])
+                    # A cancellation may arrive right after the last chunk was
+                    # read but before the file is promoted. Honor it here as
+                    # well so a cancelled track is never written back.
+                    if trk_track_id_str in cancel_list:
+                        self.progress.emit([trk_track_id_str, "Cancelled", [0, 100]])
+                        cancel_list.pop(trk_track_id_str)
+                        cancelled.add(trk_track_id_str)
+                        self.__last_cancelled = True
+                        cleanup_download_files(filename)
+                        return False
+                    # The download finished, promote the partial file
+                    os.replace(part_filename, filename)
                     if not config.get("force_raw"):
                         self.progress.emit([trk_track_id_str, "Converting", None])
                         convert_audio_format(filename, quality)
@@ -197,17 +251,18 @@ class DownloadWorker(QObject):
                     self.progress.emit([trk_track_id_str, "Downloaded", [100, 100],
                                         filename,
                                         f'{song_info["name"]} [{_artist} - {song_info["album_name"]}:{song_info["release_year"]}].f{config.get("media_format")}'])
+                    # The track exists now, make sure a stale cancellation flag
+                    # does not keep it out of the playlist.
+                    cancelled.discard(trk_track_id_str)
                     return True
         except queue.Empty:
-            if os.path.exists(filename):
-                os.remove(filename)
+            cleanup_download_files(filename)
             self.logger.error(
                 f"Network timeout from spotify for track by id '{trk_track_id_str}', download will be retried !")
             self.progress.emit([trk_track_id_str, "Timeout. Will retry", None])
             return None
         except subprocess.CalledProcessError as exc:
-            if os.path.exists(filename):
-                os.remove(filename)
+            cleanup_download_files(filename)
             self.logger.error(
                 f"Decoding error for track by id '{trk_track_id_str}', "
                 f"possibly due to use of rate limited spotify account ! {exc.returncode} | {exc.output}"
@@ -216,8 +271,7 @@ class DownloadWorker(QObject):
             traceback.print_exc()
             return None
         except Exception:
-            if os.path.exists(filename):
-                os.remove(filename)
+            cleanup_download_files(filename)
             self.progress.emit([trk_track_id_str, "Failed", None])
             self.logger.error(
                 f"Download failed for track by id '{trk_track_id_str}', Unexpected error: {traceback.format_exc()} !")
@@ -225,6 +279,13 @@ class DownloadWorker(QObject):
 
     def download_episode(self, session, episode_id_str, extra_paths="", extra_path_as_root=False):
         self.logger.info(f"Downloading episode by id '{episode_id_str}'")
+        if episode_id_str in cancel_list:
+            self.logger.info(f'The media : {episode_id_str} was cancelled !')
+            self.progress.emit([episode_id_str, "Cancelled", [0, 100]])
+            cancel_list.pop(episode_id_str)
+            cancelled.add(episode_id_str)
+            self.__last_cancelled = True
+            return False
         quality = AudioQuality.HIGH
         podcast_name, episode_name, thumbnail, release_date, total_episodes, artist = get_episode_info(session, episode_id_str)
         skip_existing_file = True
@@ -235,6 +296,7 @@ class DownloadWorker(QObject):
             self.logger.error(f"Download failed for episode by id '{episode_id_str}', Not found")
             return False
         else:
+            file_path = None
             try:
                 filename = podcast_name + " - " + episode_name
                 episode_id = EpisodeId.from_base62(episode_id_str)
@@ -255,15 +317,16 @@ class DownloadWorker(QObject):
                     self.logger.info(f"Episode by id '{episode_id_str}', already exists.. Skipping ")
                     self.progress.emit([episode_id_str, "Downloaded", [100, 100], file_path, filename])
                     return True
-                with open(file_path, 'wb') as file:
+                part_path = file_path + '.part'
+                with open(part_path, 'wb') as file:
                     while downloaded <= total_size:
                         if episode_id_str in cancel_list:
                             self.progress.emit([episode_id_str, "Cancelled", [0, 100]])
                             cancel_list.pop(episode_id_str)
+                            cancelled.add(episode_id_str)
                             self.__last_cancelled = True
-                            if os.path.exists(file_path):
-                                file.close()
-                                os.remove(file_path)
+                            file.close()
+                            cleanup_download_files(file_path)
                             return False
                         data = stream.input_stream.stream().read(_CHUNK_SIZE)
                         downloaded += len(data)
@@ -277,6 +340,8 @@ class DownloadWorker(QObject):
                             self.progress.emit([episode_id_str, "RETRY " + str(fail + 1), None])
                             break
                 if downloaded >= total_size:
+                    # The download finished, promote the partial file
+                    os.replace(part_path, file_path)
                     self.logger.info(f"Episode by id '{episode_id_str}', downloaded")
                     if extension not in ['ogg', 'wav']:
                         self.progress.emit([episode_id_str, "Converting", None, file_path, filename])
@@ -303,11 +368,11 @@ class DownloadWorker(QObject):
                 else:
                     self.logger.error(
                         f"Downloading failed for episode by id '{episode_id_str}', partial download failed !")
+                    cleanup_download_files(file_path)
                     self.progress.emit([episode_id_str, "Failed", [0, 100]])
                     return False
             except subprocess.CalledProcessError as exc:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
+                cleanup_download_files(file_path)
                 self.logger.error(
                     f"Decoding error for track by id '{episode_id_str}', "
                     f"possibly due to use of rate limited spotify account ! {exc.returncode} | {exc.output}"
@@ -316,6 +381,7 @@ class DownloadWorker(QObject):
                 traceback.print_exc()
                 return None
             except Exception:
+                cleanup_download_files(file_path)
                 self.logger.error(
                     f"Downloading failed for episode by id "
                     f"'{episode_id_str}', Unexpected Exception: {traceback.format_exc()}"
@@ -388,6 +454,11 @@ class DownloadWorker(QObject):
                         if attempt == 1000 + config.get("max_retries"):
                             # This was invalid media download type item on queue, to not retry
                             break
+                        elif item['media_id'] in cancelled:
+                            # A cancelled item must not be written back to the
+                            # failure queue, otherwise it would show up again
+                            # as a retry candidate.
+                            failed_downloads.pop(item['media_id'], None)
                         else:
                             failed_downloads[item['media_id']] = item
                         break

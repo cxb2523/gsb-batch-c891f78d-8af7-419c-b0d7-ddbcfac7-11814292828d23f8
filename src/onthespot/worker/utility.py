@@ -5,7 +5,8 @@ from PyQt5.QtCore import QObject, pyqtSignal
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from ..otsconfig import config
-from ..runtimedata import get_logger, playlist_m3u_queue, downloaded_data, session_pool, unavailable
+from ..runtimedata import get_logger, playlist_m3u_queue, downloaded_data, session_pool, unavailable, cancelled, \
+    playlist_m3u_done
 from ..utils.spotify import get_album_tracks, get_album_name, get_artist_albums, get_show_episodes, get_episode_info, \
     get_song_info, get_tracks_from_playlist, get_playlist_data, sanitize_data
 from ..utils.utils import re_init_session
@@ -16,40 +17,86 @@ logger = get_logger("worker.utility")
 class PlayListMaker(QObject):
     changed_media = pyqtSignal(str, bool)
     finished = pyqtSignal()
+
     __stop = False
+
+    def _playlist_ready(self, play_id):
+        """Return True once every track that should end up in the playlist is done.
+
+        A track is done when it was downloaded, when it was reported as
+        unavailable by spotify or when the user cancelled it. Cancelled and
+        unavailable tracks are removed from the playlist, so they never block
+        its creation.
+        """
+        entry = playlist_m3u_queue.get(play_id)
+        if entry is None:
+            return False
+        # Wait for the parser to finish adding every track of the playlist,
+        # otherwise a playlist could be written with only its first track.
+        if not entry.get('complete', True):
+            return False
+        for track_id in entry['tracks']:
+            if track_id in unavailable or track_id in cancelled:
+                continue
+            media_data = downloaded_data.get(track_id)
+            if not media_data or not media_data.get('media_path'):
+                return False
+        return True
+
+    def build_playlist(self, play_id):
+        """Write the m3u8 file for a playlist if it is ready.
+
+        Returns True when the playlist was written by this call, False when it
+        still has pending tracks (or was already generated / is unknown).
+        """
+        if play_id in playlist_m3u_done:
+            # A playlist must only ever be generated once.
+            playlist_m3u_queue.pop(play_id, None)
+            return False
+        if not self._playlist_ready(play_id):
+            return False
+        entry = playlist_m3u_queue[play_id]
+        filename = entry['filename']
+        lines = ['#EXTM3U\n']
+        tid = 1
+        for track_id in entry['tracks']:
+            if track_id in unavailable:
+                logger.info(f'Playlist: {play_id}, track: {track_id}  unavailable for adding, skipping')
+                continue
+            if track_id in cancelled:
+                logger.info(f'Playlist: {play_id}, track: {track_id}  was cancelled, skipping')
+                continue
+            lines.append(
+                f'#EXTINF:{tid}, {downloaded_data[track_id]["media_name"]}\n'
+                f'{downloaded_data[track_id]["media_path"]}\n'
+            )
+            tid = tid + 1
+        logger.info(f'Playlist {play_id} has all items ready, making m3u8 playlist at: {filename}')
+        os.makedirs(os.path.dirname(filename), exist_ok=True)
+        # Write to a temporary file and move it in place so a partially written
+        # playlist is never left behind and the file only appears once.
+        tmp_filename = filename + '.tmp'
+        with open(tmp_filename, 'w', encoding='UTF-8') as f:
+            f.writelines(lines)
+        os.replace(tmp_filename, filename)
+        playlist_m3u_done.add(play_id)
+        playlist_m3u_queue.pop(play_id, None)
+        logger.info(f'Playlist: {play_id} created, removing from queue list')
+        return True
 
     def run(self):
         logger.info('Playlist m3u8 builder is running....')
         while not self.__stop:
-            downloaded_and_available = set(downloaded_data.keys()).difference(unavailable)
             for play_id in list(playlist_m3u_queue.keys()):
-                logger.info(f'Playlist m3u8 checking ID {play_id}')
-                # Remove unavailable tracks from playlist items and see if all of its item are available in
-                # downloaded_and_available set
-                all_downloadable_in_playlist = set(playlist_m3u_queue[play_id]['tracks']).difference(unavailable)
-                if all_downloadable_in_playlist.issubset(downloaded_and_available):
-                    logger.info(f'Playlist {play_id} has all items ready, making m3u8 playlist at: '
-                                f'{{play_queue[play_id]["filename"]}}!')
-                    # Write the m3u8 header
-                    os.makedirs(os.path.dirname(playlist_m3u_queue[play_id]['filename']), exist_ok=True)
-                    with open(playlist_m3u_queue[play_id]['filename'], 'w', encoding='UTF-8') as f:
-                        f.write('#EXTM3U\n')
-                    tid = 1
-                    for track_id in playlist_m3u_queue[play_id]['tracks']:
-                        logger.info(f'Playlist: {play_id}, adding track: {track_id} to m3u8')
-                        if track_id in unavailable:
-                            logger.info(f'Playlist: {play_id}, track: {track_id}  unavailable for adding, skipping')
-                            continue
-                        with open(playlist_m3u_queue[play_id]['filename'], 'a', encoding='UTF-8') as f:
-                            f.write(
-                                f'#EXTINF:{tid}, {downloaded_data[track_id]["media_name"]}\n'
-                                f'{downloaded_data[track_id]["media_path"]}\n'
-                            )
-                        tid = tid + 1
-                    logger.info(f'Playlist: {play_id} created, removing fro queue list')
-                    playlist_m3u_queue.pop(play_id)
-                else:
+                try:
+                    if self.build_playlist(play_id):
+                        continue
+                    if play_id in playlist_m3u_done:
+                        continue
                     logger.info(f"Playlist {play_id} has some items left to download")
+                except Exception:
+                    logger.error(f'Failed to generate playlist {play_id}, will retry: '
+                                 f'{__import__("traceback").format_exc()}')
             time.sleep(4)
         self.finished.emit()
 
@@ -198,22 +245,38 @@ class ParsingQueueProcessor(QObject):
                         'playlist_owner': owner,
                         'playlist_desc': description
                     })
-                    if enable_m3u:
-                        playlist_m3u_queue[item['media_id']] = {
+                    if enable_m3u and item['media_id'] not in playlist_m3u_done:
+                        # Track the playlist only once. If the same playlist is
+                        # parsed again while its downloads are still running,
+                        # rebuild its track list from scratch instead of
+                        # appending duplicates. The entry stays incomplete until
+                        # every track was enqueued, so the m3u8 builder knows
+                        # when the list is final.
+                        entry = {
                             'filename': os.path.abspath(
                                 os.path.join(
                                     config.get('download_root'),
                                     config.get('playlist_name_formatter').format(name=name, owner=owner,
                                                                                  description=description) + ".m3u8")
                             ),
-                            'tracks': []
+                            'tracks': [],
+                            'complete': False
                         }
+                        playlist_m3u_queue[item['media_id']] = entry
+                    else:
+                        entry = None
+                    pending_tracks = []
                     for song in playlist_songs:
                         if song['track']['id'] is not None:
-                            if enable_m3u:
-                                playlist_m3u_queue[item['media_id']]['tracks'].append(song['track']['id'])
+                            if entry is not None:
+                                pending_tracks.append(song['track']['id'])
                             self.enqueue_tracks([song['track']], enqueue_part_cfg=enqueue_part_cfg,
                                                 log_id=f'{item_name}:{item["media_id"]}', item_type=f"Playlist [{name}]")
+                    if entry is not None:
+                        # Publish the complete list in one step so the builder
+                        # never observes a half filled playlist.
+                        entry['tracks'] = pending_tracks
+                        entry['complete'] = True
                     if not item['data'].get('hide_dialogs', False):
                         self.progress.emit(f"Added playlist '{item_name}' by {owner} to download queue !")
                 elif item['media_type'] == 'track':

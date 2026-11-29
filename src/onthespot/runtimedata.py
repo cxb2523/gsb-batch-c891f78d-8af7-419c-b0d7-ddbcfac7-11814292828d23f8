@@ -27,6 +27,14 @@ downloads_status = {}
 playlist_m3u_queue = {}
 downloaded_data = {}
 unavailable = set()
+# Media ids that were explicitly cancelled this session. Unlike cancel_list,
+# entries are kept here after the download worker acknowledges the request so
+# that the m3u8 builder can still tell a cancelled item apart from one that is
+# simply still waiting in the queue.
+cancelled = set()
+# Playlist ids whose m3u8 file has already been written. A playlist must only
+# be generated once even if it is parsed multiple times.
+playlist_m3u_done = set()
 
 loglevel = int(os.environ.get("LOG_LEVEL", 20))
 
