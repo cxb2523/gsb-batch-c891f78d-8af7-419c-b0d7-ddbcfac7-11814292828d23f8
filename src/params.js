@@ -150,6 +150,18 @@ export function createParams(defaults, options = {}) {
     return applied;
   };
 
+  // Dry run for apply(): every entry that would be refused — unknown keys and values whose
+  // shape does not match their default — is reported, and nothing is written. A whole import
+  // is validated up front so a bad key can never leave the store half-applied.
+  const validate = (values) => {
+    if (!values || typeof values !== "object" || Array.isArray(values)) return null;
+    const rejected = [];
+    for (const [key, value] of Object.entries(values)) {
+      if (!(key in params) || !fits(value, defaults[key])) rejected.push(key);
+    }
+    return rejected;
+  };
+
   // Resets everything by default, transient keys included — "reset to defaults" that
   // leaves some values behind is the more surprising reading. Pass a subset to narrow it.
   const reset = (subset = keys) => {
@@ -161,10 +173,16 @@ export function createParams(defaults, options = {}) {
   let timer = null;
   let flush = () => {};
   let stop = () => {};
+  // False once persistence has been torn down ($stop or $clear). A preset store flushes
+  // before its own writes; after a teardown that flush must be a no-op, and no debounced
+  // write scheduled before the teardown may land either.
+  let persisting = false;
 
   if (storageKey) {
+    persisting = true;
     // Only what differs from the defaults is kept, so a changed default reaches untouched controls.
     flush = () => {
+      if (!persisting) return;
       clearTimeout(timer);
       timer = null;
       writeStorage(storageKey, snapshot(persisted.filter((key) => !atDefault(key))));
@@ -178,6 +196,7 @@ export function createParams(defaults, options = {}) {
     // The write itself is debounced on top of that: dragging a slider would otherwise hit
     // localStorage synchronously on every step, which is a visible hitch.
     const schedulePersist = () => {
+      if (!persisting) return;
       clearTimeout(timer);
       timer = setTimeout(flush, delay);
     };
@@ -203,6 +222,8 @@ export function createParams(defaults, options = {}) {
     if (canListen) addEventListener("pagehide", onHide);
 
     stop = () => {
+      if (!persisting) return;
+      persisting = false;
       clearTimeout(timer);
       timer = null;
       stops.forEach((s) => s());
@@ -216,6 +237,7 @@ export function createParams(defaults, options = {}) {
     $persisted: persisted,
     $snapshot: snapshot,
     $apply: apply,
+    $validate: validate,
     $reset: reset,
     $flush: flush,
     $stop: stop,
@@ -226,14 +248,15 @@ export function createParams(defaults, options = {}) {
       }
     },
     // Drops the save and any write still waiting, so a reload comes back to the defaults.
+    // Persistence is torn down as well: a later edit must not quietly recreate the save the
+    // caller just cleared, and a preset store's flush must not write anything afterwards.
     $clear: () => {
-      clearTimeout(timer);
-      timer = null;
       if (storageKey) {
         try {
           localStorage.removeItem(storageKey);
         } catch {}
       }
+      stop();
     },
     // A query string for the current state, skipping anything still at its default — for
     // "copy a link to this look".

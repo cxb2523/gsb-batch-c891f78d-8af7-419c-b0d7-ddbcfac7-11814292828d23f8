@@ -116,6 +116,7 @@ const snapshot = params.$snapshot();
 const maybeCount: number | undefined = snapshot.count;
 params.$reset();
 params.$reset(["count", "speed"]);
+const badKeys: string[] | null = params.$validate({ speed: "fast", count: 2 });
 params.$ease(0);
 params.$flush();
 params.$clear();
@@ -144,7 +145,19 @@ presets.remove("mine");
 presets.markCustom();
 presets.exportFile("look");
 presets.exportFile("look", presets.snapshot());
-presets.importFile(new File(["{}"], "look.json")).then((keys) => keys.length);
+presets.importFile(new File(["{}"], "look.json")).then((result) => {
+  const applied: string[] = result.applied;
+  const rejected: string[] = result.rejected;
+  const message: string = result.error ? result.error.message : "";
+  return applied.length + rejected.length + message.length;
+});
+const imported = presets.importJSON('{ "name": "look", "params": { "speed": 1 } }');
+if (imported.rejected.length === 0 && imported.error === null) {
+  const applied: string[] = imported.applied;
+  console.log(applied.join());
+}
+// @ts-expect-error importJSON takes text or an object, not a number
+presets.importJSON(42);
 const current: string = presets.current();
 const names: string[] = [...presets.builtinNames(), ...presets.userNames()];
 const json: string = presets.toJSON();

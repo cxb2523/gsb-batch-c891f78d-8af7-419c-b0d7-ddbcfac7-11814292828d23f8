@@ -36,14 +36,20 @@ export interface ParamHelpers<T> {
   $snapshot(subset?: readonly Keys<T>[]): Partial<T>;
   /** Writes what fits the schema in one batch and returns the keys it took. */
   $apply(values: object | null | undefined): string[];
+  /**
+   * Dry run for `$apply`: reports every entry that would be refused (unknown keys or values
+   * whose shape does not match their default) without writing anything. Returns null when
+   * `values` is not a plain object.
+   */
+  $validate(values: unknown): string[] | null;
   $reset(subset?: readonly Keys<T>[]): void;
-  /** Forces the storage write. */
+  /** Forces the storage write. A no-op after $stop() or $clear(). */
   $flush(): void;
-  /** Stops persisting. */
+  /** Stops persisting; later writes, including a preset store's flush, do nothing. */
   $stop(): void;
   /** Retimes every parameter that travels. */
   $ease(ms: number): void;
-  /** Removes the stored save and any write still waiting. */
+  /** Removes the stored save and any write still waiting, then stops persisting. */
   $clear(): void;
   /** A query string of everything that differs from the defaults. */
   $toQuery(): string;

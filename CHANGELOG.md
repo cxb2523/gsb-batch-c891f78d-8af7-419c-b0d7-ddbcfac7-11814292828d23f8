@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `params.$validate(values)` — a dry run for `$apply` that reports every key it would refuse
+  without writing anything.
+- `presets.importJSON(input)` — imports JSON text or a parsed value without throwing,
+  returning `{ applied, rejected, error }`. `importFile` resolves to the same shape.
+
+### Changed
+
+- A preset write (`save`, `remove`, or a named `{ name, params }` import) first flushes the
+  parameter store's pending write, so a debounced save can no longer land behind it or
+  overwrite it when the two share a storage key.
+- Preset writes are atomic against `localStorage`: if the storage write throws, the
+  in-memory preset list and `current` stay exactly as they were (`save` returns `null`).
+- `params.$stop()` and `params.$clear()` now end persistence for good — afterwards no change,
+  debounced write, or preset-store flush can write the parameter key. `$clear` also tears the
+  persistence effects down.
+- Imports are all-or-nothing: a value that does not fit the schema rejects the whole file and
+  lists its keys in `rejected`, instead of applying the keys that fit. A partial import still
+  leaves unmentioned keys at their current values, and a named wrapper stores the full
+  post-import snapshot so `current` always matches what reloading it restores.
+- Malformed import JSON reports an `error` in the result rather than rejecting the Promise, so
+  a bad file never surfaces as an unhandled rejection.
+
 ## 0.2.1
 
 ### Changed

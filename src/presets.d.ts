@@ -14,6 +14,15 @@ export interface PresetStoreOptions<T> {
   onApply?: ((applied: string | object, keys: string[]) => void) | null;
 }
 
+export interface PresetImportResult {
+  /** Keys applied to the parameter store. Empty when nothing was imported. */
+  applied: string[];
+  /** Entries that did not fit the schema — the whole import is refused when this is non-empty. */
+  rejected: string[];
+  /** A parse failure, a non-object file, or a storage write that failed; otherwise null. */
+  error: Error | null;
+}
+
 export interface PresetStore<T> {
   /** The name of the preset in effect. */
   readonly current: Signal<string>;
@@ -25,11 +34,23 @@ export interface PresetStore<T> {
   /** A saved preset by name, whatever it is called. */
   load(name: string): string[];
   markCustom(): void;
-  save(name: string): Partial<T>;
+  /**
+   * Snapshots the current state and saves it under `name`. The parameter store's pending
+   * write is flushed first, and the in-memory copy only changes once localStorage accepted
+   * the write. Returns the snapshot, or null when storage refused it and nothing changed.
+   */
+  save(name: string): Partial<T> | null;
   remove(name: string): void;
   /** Downloads `values`, or the saved preset of that name, or the current state. */
   exportFile(name?: string, values?: unknown): void;
-  importFile(file: Blob): Promise<string[]>;
+  /**
+   * Imports JSON text or an already parsed value without throwing: a bare snapshot or a
+   * `{ name, params }` wrapper. Bad entries reject the whole import and are listed in
+   * `rejected` before any parameter is touched.
+   */
+  importJSON(input: string | object): PresetImportResult;
+  /** Reads a file and runs it through importJSON. Only rejects on a FileReader failure. */
+  importFile(file: Blob): Promise<PresetImportResult>;
   toJSON(): string;
 }
 

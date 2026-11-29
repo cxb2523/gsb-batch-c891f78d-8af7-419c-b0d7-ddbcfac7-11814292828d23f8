@@ -1698,11 +1698,19 @@ class GUI {
     });
 
     // A malformed file rejects; without the catch that surfaces as an unhandled rejection
-    // and the user gets no sign that anything happened.
+    // and the user gets no sign that anything happened. A file that reads but does not fit
+    // the schema comes back resolved with an error instead, and is reported the same way.
     const importFile = (file) =>
       store
         .importFile(file)
-        .then(() => refresh(store.current.peek()))
+        .then((result) => {
+          if (result.error) {
+            console.warn("[guspira] could not import preset:", result.error);
+            if (opts.onImportError) opts.onImportError(result.error);
+            return;
+          }
+          refresh(store.current.peek());
+        })
         .catch((e) => {
           console.warn("[guspira] could not import preset:", e);
           if (opts.onImportError) opts.onImportError(e);

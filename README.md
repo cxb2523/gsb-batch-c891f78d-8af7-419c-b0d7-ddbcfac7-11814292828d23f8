@@ -810,15 +810,19 @@ parameters:
 | --- | --- |
 | `params.$snapshot()` | plain object of the current values |
 | `params.$apply(values)` | write a batch of values, skipping unknown keys and wrong types |
+| `params.$validate(values)` | dry run for `$apply`: the keys it would refuse, without writing |
 | `params.$reset()` | back to defaults — every key, `exclude`d ones included |
 | `params.$toQuery()` | query string of everything that differs from defaults |
 | `params.$ease(ms)` | retime every parameter that travels |
-| `params.$flush()` | force the pending storage write |
-| `params.$stop()` | stop persisting |
-| `params.$clear()` | remove the stored save, and any write still waiting |
+| `params.$flush()` | force the pending storage write; a no-op after `$stop()` / `$clear()` |
+| `params.$stop()` | stop persisting — later changes (and a preset store's flush) write nothing |
+| `params.$clear()` | remove the stored save and any write still waiting, then stop persisting |
 
 Writes are debounced and flushed on `pagehide`, so dragging a slider doesn't hammer
-`localStorage` and closing the tab doesn't lose the last change.
+`localStorage` and closing the tab doesn't lose the last change. A preset store's own writes
+go behind this queue: `save`, `remove` and a named import first force the pending parameter
+write onto disk, so a debounced save can never land behind them or overwrite them when the
+two share a storage key.
 
 Only what differs from the defaults is stored, and nothing is written until something changes.
 A default you change later therefore reaches everyone who never moved that control, and
@@ -849,6 +853,19 @@ gives you the whole state to paste into a bug report.
 `presets.load(name)` is always the saved one, so a look saved under a built-in's name is still
 reachable. The picker of built-ins only appears when there are some, and it sits out
 panel-wide rerolls — rolling it would apply a whole preset over the roll.
+
+Every preset write is ordered against the parameter store and made atomically: `save`,
+`remove` and a named import first flush any pending parameter write, and the in-memory list
+only changes once `localStorage` accepted the new copy — a full or blocked store makes the
+call fail (`save` returns `null`) with no half-updated state behind.
+
+Import accepts a bare snapshot or a `{ name, params }` wrapper. A partial object fills in from
+the current state: keys it does not mention keep their values, and a named wrapper stores the
+full post-import snapshot so reloading it restores exactly that look and `current` ends on its
+name. Imports are all-or-nothing and never throw — `presets.importJSON(textOrObject)` (and the
+Promise from `importFile(file)`) resolve to
+`{ applied, rejected, error }`: one value that does not fit the schema rejects the whole file,
+lists its keys in `rejected`, and leaves every parameter untouched.
 
 `addPresets` builds four rows, not eight: the picker, the saved list with **Load** and **✕**
 beside it, the name field with **Save** beside it, and **Export** / **Import** sharing a row.

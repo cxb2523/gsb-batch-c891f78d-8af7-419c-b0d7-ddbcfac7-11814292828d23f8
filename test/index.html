@@ -1004,11 +1004,11 @@
         fileParams.amount.set(0.9);
         fileParams.tint.set("#ffffff");
         const file = new File([text], "a-look.json", { type: "application/json" });
-        const applied = await fileStore.importFile(file);
+        const imported = await fileStore.importFile(file);
         check("importFile applied the file", fileParams.amount() === 0.25 && fileParams.tint() === "#2f6fd0",
           `${fileParams.amount()} ${fileParams.tint()}`);
-        check("…and reported what it applied", applied.includes("amount") && applied.includes("tint"),
-          applied.join(","));
+        check("…and reported what it applied", imported.applied.includes("amount") && imported.applied.includes("tint"),
+          imported.applied.join(","));
 
         // a wrapped file, the shape a hand-written preset tends to take
         const wrapped = new File(
@@ -1031,11 +1031,25 @@
           check("…and saves no preset under it", namedStore.userNames().length === 0);
         }
 
-        // and a broken one rejects rather than throwing into the void
-        let rejected = false;
-        await fileStore.importFile(new File(["{ not json"], "bad.json")).catch(() => (rejected = true));
-        check("a malformed file rejects", rejected);
+        // and a broken one reports rather than throwing into the void
+        let readerFailure = false;
+        const malformed = await fileStore
+          .importFile(new File(["{ not json"], "bad.json"))
+          .catch(() => { readerFailure = true; return null; });
+        check("a malformed file reports an error", readerFailure || (malformed && malformed.error !== null),
+          JSON.stringify(malformed));
         check("…leaving the values alone", fileParams.amount() === 0.75, String(fileParams.amount()));
+
+        // a value that does not fit rejects the whole import, good keys included
+        const before = { amount: fileParams.amount(), tint: fileParams.tint(), mode: fileParams.mode() };
+        const mismatch = await fileStore.importFile(
+          new File([JSON.stringify({ amount: 0.11, tint: 5 })], "mismatch.json")
+        );
+        check("a type mismatch lists the rejected key", mismatch.rejected.join() === "tint", mismatch.rejected.join());
+        check("…and applies nothing at all", mismatch.applied.length === 0);
+        check("…so every parameter keeps its value",
+          fileParams.amount() === before.amount && fileParams.tint() === before.tint &&
+            fileParams.mode() === before.mode);
       }
 
       // --- names, ranges and what a field shows -------------------------------------------
@@ -1371,6 +1385,54 @@
         check("$clear() holds through the page going away", localStorage.getItem("t5") === null,
           String(localStorage.getItem("t5")));
         kept.$stop();
+      }
+
+      // --- preset and parameter stores keep their writes in step ---------------------------
+      {
+        const p = createParams({ a: 1, b: 2 }, { storageKey: "t6p", delay: 60 });
+        const s = createPresetStore(p, { storageKey: "t6s" });
+
+        p.a.set(8);
+        // The debounced parameter write is still pending; saving must flush it first.
+        check("the pending write has not landed yet", localStorage.getItem("t6p") === null);
+        s.save("look");
+        check("saving a preset flushes the pending parameters first",
+          JSON.parse(localStorage.getItem("t6p")).a === 8, localStorage.getItem("t6p"));
+        check("the preset stores the same values",
+          JSON.parse(localStorage.getItem("t6s")).look.a === 8, localStorage.getItem("t6s"));
+
+        // One storage key shared by both layers: the preset must be the last thing written.
+        const shared = createParams({ a: 1, b: 2 }, { storageKey: "t6shared", delay: 60 });
+        const sharedStore = createPresetStore(shared, { storageKey: "t6shared" });
+        shared.b.set(4);
+        sharedStore.save("sh");
+        check("the preset wins a shared storage key",
+          "sh" in JSON.parse(localStorage.getItem("t6shared")),
+          localStorage.getItem("t6shared"));
+
+        // After $stop, preset operations must not write through the parameter store at all.
+        p.a.set(2);
+        p.$stop();
+        localStorage.removeItem("t6p");
+        p.b.set(3);
+        s.save("after-stop");
+        check("after $stop a preset save writes no parameters", localStorage.getItem("t6p") === null);
+        check("…but still writes the preset", "after-stop" in JSON.parse(localStorage.getItem("t6s")));
+        await new Promise((r) => setTimeout(r, 90));
+        check("…and nothing lands later", localStorage.getItem("t6p") === null);
+
+        // $clear has the same silence, and removes the save first.
+        const c = createParams({ a: 1 }, { storageKey: "t6c", delay: 60 });
+        const cs = createPresetStore(c, { storageKey: "t6cs" });
+        c.a.set(9);
+        await new Promise((r) => setTimeout(r, 90));
+        c.$clear();
+        check("$clear removes the save", localStorage.getItem("t6c") === null);
+        c.a.set(10);
+        cs.save("after-clear");
+        check("after $clear a preset save writes no parameters", localStorage.getItem("t6c") === null);
+        await new Promise((r) => setTimeout(r, 90));
+        check("…and the save is not recreated", localStorage.getItem("t6c") === null);
       }
 
       // --- panel destroy --------------------------------------------------------------
