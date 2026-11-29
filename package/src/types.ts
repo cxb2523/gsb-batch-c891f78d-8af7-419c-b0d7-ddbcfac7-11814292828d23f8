@@ -103,7 +103,16 @@ export type QueueChangeEventHandler = (queue: SpeechUtterancesQueue) => void;
 
 export type SpeechQueue = SpeechQueueItem[];
 
-export type SpeechQueueItem = { text: string; utterance: SpeechSynthesisUtterance; setSpeechStatus: SpeechStatusUpdater };
+export type SpeechQueueItem = {
+  text: string;
+  utterance: SpeechSynthesisUtterance;
+  setSpeechStatus: SpeechStatusUpdater;
+  /**
+   * Identifier of the `useSpeech` instance that owns this entry.
+   * Entries created without an owner are treated as global entries.
+   */
+  instanceId?: string;
+};
 
 export type SpeechStatusUpdater = (newStatus: SpeechStatus) => void;
 
@@ -112,6 +121,6 @@ export type SpeechUtterancesQueue = Partial<SpeechSynthesisUtterance>[];
 // utils.tsx
 export type Index = string | number;
 
-export type State = { stopReason: "auto" | "change" | "manual" };
+export type State = { stopReason: "auto" | "manual" };
 
 export type Words = string | Words[];

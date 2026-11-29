@@ -1,6 +1,6 @@
 import { defaults, directiveRegex, idPrefix, spaceDelimiter, specialSymbol } from "@/constants";
 import { composeProps, createElementWithProps } from "@/lib/dom";
-import { addToQueue, clearQueue, clearQueueHook, clearQueueUnload, dequeue, emit, removeFromQueue, speakFromQueue, subscribe } from "@/lib/queue";
+import { addToQueue, clearQueue, clearQueueHook, clearQueueUnload, dequeue, emit, getQueueHead, removeFromQueue, speakFromQueue, subscribe } from "@/lib/queue";
 import { findCharIndex, getIndex, indexText, isParent, isSetStateFunction, nodeToKey, nodeToWords, parent, stripDirectives, toText } from "@/lib/react";
 import { setState, state } from "@/lib/state";
 import { cancel, getProgress, isMobile, parse, sanitize, shouldHighlightNextPart, splitNode, textToChunks } from "@/lib/utils";
@@ -14,7 +14,6 @@ import type {
   SpeechSynthesisEventName,
   SpeechSynthesisUtteranceProps,
   SpeechUtterancesQueue,
-  State,
   UpdateMode,
   UseSpeakOptions,
   UseSpeechOptions,
@@ -112,6 +111,9 @@ export function useSpeechInternal({
   const { utteranceRef, updateProps } = useSpeechSynthesisUtterance();
   const highlightRef = useRef(false);
   const directiveRef = useRef<{ event: DirectiveEvent; delay: number; abortDelay?: VoidFunction }>({ event: null, delay: 0 });
+  // Tracks whether this instance currently owns an active (speaking or queued) entry.
+  // It makes stop/unmount cleanup idempotent regardless of how many events fire.
+  const activeRef = useRef(false);
 
   const uniqueId = useMemo(() => `${idPrefix}${id ?? crypto.randomUUID()}`, [id]);
   const key = useMemo(() => (stableText ? text : nodeToKey(text)), [text, stableText]);
@@ -203,7 +205,6 @@ export function useSpeechInternal({
     }
 
     function startEventHandler() {
-      window.addEventListener("beforeunload", clearQueueUnload);
       setState({ stopReason: "auto" });
       highlightRef.current = true;
       if (directiveRef.current.event || directiveRef.current.delay) reset();
@@ -228,25 +229,19 @@ export function useSpeechInternal({
           return;
         }
       }
-      if (state.stopReason === "change") {
-        if (speakingWordRef.current) {
-          const currentLength = utterance.text.length;
-          utterance.text = utterance.text.slice(speakingWordRef.current.charIndex).trimStart();
-          offset += currentLength - utterance.text.length;
-          setSpeakingWord(null);
-        }
-        return speakFromQueue();
-      }
+      // Terminal cleanup. The guard makes this path idempotent: browsers may
+      // fire both `error` and `end` for one cancellation, and stop() may also
+      // have already torn this instance down.
+      if (!activeRef.current) return;
+      activeRef.current = false;
       if (state.stopReason === "auto") onBoundary?.({ progress: 100 });
       if (synth.paused) cancel();
-      window.removeEventListener("beforeunload", clearQueueUnload);
       setSpeechStatus("stopped");
       setSpeakingWord(null);
-      utterance.onstart = null;
-      utterance.onend = null;
-      utterance.onerror = null;
-      utterance.onboundary = null;
-      removeFromQueue(utterance, onQueueChange);
+      detachEventHandlers();
+      // Detach first, then remove: removing the speaking entry cancels speech,
+      // and the detached handlers cannot run again for this instance.
+      removeFromQueue(utterance, onQueueChange, uniqueId);
       speakFromQueue();
       onStop?.();
     }
@@ -263,17 +258,44 @@ export function useSpeechInternal({
       onBoundary?.({ progress: getProgress(offset + charIndex + charLength, speechText.length) });
     }
 
-    utterance.onstart = startEventHandler;
-    utterance.onend = stopEventHandler;
-    utterance.onerror = stopEventHandler;
-    utterance.onboundary = boundaryEventHandler;
+    function attachEventHandlers() {
+      utterance.onstart = startEventHandler;
+      utterance.onend = stopEventHandler;
+      utterance.onerror = stopEventHandler;
+      utterance.onboundary = boundaryEventHandler;
+    }
 
-    if (!preserveUtteranceQueue) clearQueue();
-    addToQueue({ text: speechText, utterance, setSpeechStatus }, onQueueChange);
+    function detachEventHandlers() {
+      utterance.onstart = null;
+      utterance.onend = null;
+      utterance.onerror = null;
+      utterance.onboundary = null;
+    }
+
+    attachEventHandlers();
+
+    // Only discard this instance's own prior entries; other instances keep
+    // their place in the shared queue. Detach first: the synth may still be
+    // speaking the old utterance after its queue entry is removed, and its
+    // eventual `end`/`error` event must not tear down the new entry.
+    if (!preserveUtteranceQueue) {
+      detachEventHandlers();
+      clearQueue(false, 0, false, uniqueId);
+    }
+    addToQueue({ text: speechText, utterance, setSpeechStatus, instanceId: uniqueId }, onQueueChange);
     setSpeechStatus("started");
+    activeRef.current = true;
+    attachEventHandlers();
     if (!synth.speaking) return speakFromQueue();
     if (preserveUtteranceQueue && speechStatus !== "started") return setSpeechStatus("queued");
+    if (getQueueHead()?.instanceId !== uniqueId) return setSpeechStatus("queued");
+    // Restarting this instance while it owns the speaking entry: detach the
+    // handlers before cancelling so the old run cannot tear down the new one,
+    // then re-attach for the fresh run.
+    detachEventHandlers();
     cancel();
+    attachEventHandlers();
+    speakFromQueue();
   }
 
   function pause() {
@@ -285,17 +307,20 @@ export function useSpeechInternal({
     }
   }
 
-  function stop({ status = speechStatusRef.current, stopReason }: { status?: SpeechStatus; stopReason?: State["stopReason"] } = {}) {
-    if (status === "stopped") return;
+  function stop({ status = speechStatusRef.current }: { status?: SpeechStatus } = {}) {
+    // Idempotent: once this instance no longer owns an active queue entry,
+    // repeated calls (manual stop, unmount, duplicate events) are no-ops.
+    if (!activeRef.current || status === "stopped") return;
     if (status === "queued") {
-      removeFromQueue(utteranceRef.current!, onQueueChange);
+      activeRef.current = false;
+      removeFromQueue(utteranceRef.current!, onQueueChange, uniqueId);
       return setSpeechStatus("stopped");
     }
     if (directiveRef.current.delay || directiveRef.current.event === "pause") {
       reset();
       speakFromQueue();
     }
-    cancel(stopReason);
+    cancel();
   }
 
   function highlightedText(node: ReactNode, index = ""): ReactNode {
@@ -314,6 +339,13 @@ export function useSpeechInternal({
     if (Array.isArray(node)) return node.map((child, i) => highlightedText(child, getIndex(index, i)));
     if (isValidElement<NodeProps>(node)) return cloneElement(node, { children: highlightedText(node.props.children, index) });
   }
+
+  // Register the unload cleanup once per instance instead of on every run so
+  // repeated start/stop cycles cannot stack duplicate listeners.
+  useEffect(() => {
+    window.addEventListener("beforeunload", clearQueueUnload);
+    return () => window.removeEventListener("beforeunload", clearQueueUnload);
+  }, []);
 
   useEffect(() => {
     return () => stop({ status: speechStatusRef.current });
@@ -354,12 +386,14 @@ export function useSpeechInternal({
     };
   }, [speakingWord, highlightText, showOnlyHighlightedText, highlightMode]);
 
+  // Hot parameter updates (rate, pitch, volume, lang, voice) apply only to
+  // speech that has not started yet. The utterance currently speaking keeps
+  // running uninterrupted; the next utterance/run picks up the new properties.
   useEffect(() => {
-    if (speechStatusRef.current !== "started") return;
+    if (!activeRef.current) return;
     const timeout = setTimeout(() => {
       updateProps({ pitch, rate, volume, lang, voiceURI });
       if (directiveRef.current.delay) return;
-      stop({ stopReason: "change" });
       emit(onQueueChange);
     }, 500);
     return () => clearTimeout(timeout);
