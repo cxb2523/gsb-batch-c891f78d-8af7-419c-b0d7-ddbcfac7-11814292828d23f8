@@ -2,6 +2,31 @@
 
 Integration of [node-canvas](https://github.com/Automattic/node-canvas) and [headless-gl](https://github.com/stackgl/headless-gl).
 
+## WebGL resize synchronization
+
+For a canvas that has taken a WebGL context, changing `width`/`height` (through
+the properties or `setAttribute`) resizes the GL drawing buffer and recreates
+the underlying 2D backing surface at the same size. Assigning a value equal to
+the current dimension is a no-op, so surfaces are not rebuilt needlessly. Every
+pixel export — the `__ctx__` getter, `toBuffer`, `toDataURL`, and
+`createPNGStream`/`createJPEGStream`/`createPDFStream` — first reads the current
+GL pixels (with the bottom-left GL origin flipped to the top-left 2D order), so
+an export always reflects the latest GL content at the current size and never
+carries content from an earlier, smaller surface. Canvases that only ever use a
+2D context keep their original behavior.
+
+## Testing
+
+```
+npm test
+```
+
+Runs `test/webgl-resize-acceptance.js`, which draws distinguishable GL color
+blocks, resizes the canvas through both the `width`/`height` properties and
+`setAttribute`, and asserts the exported pixel values, dimensions, and row order
+across every export path. It also covers repeated same-valued assignments and a
+plain 2D canvas.
+
 ## Demos:
 
 #### with threejs
