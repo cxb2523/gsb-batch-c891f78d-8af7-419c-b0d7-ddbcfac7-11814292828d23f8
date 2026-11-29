@@ -21,17 +21,15 @@
 
 import { SlashCommandBuilder } from 'discord.js';
 import { inputAudio } from '../AudioBackend/QueueSystem.js';
-import { files, isAudioStatePaused, playerStatus, toggleAudioState } from '../AudioBackend/AudioControl.js';
-import { audio } from '../AudioBackend/PlayAudio.js';
+import { isAudioStatePaused, playerStatus, toggleAudioState } from '../AudioBackend/AudioControl.js';
+import { getCurrentFile, getQueueLength } from '../AudioBackend/PlaybackState.js';
+import { displayName } from '../AudioBackend/PlayAudio.js';
 import { PermissionFlagsBits } from 'discord-api-types/v10';
 import { readFileSync } from 'node:fs';
-import { votes } from '../Utilities/Voting.js';
 import i18next from '../Utilities/i18n.js';
 
 const t = i18next.t;
 const { djRole, ownerID } = JSON.parse(readFileSync('./config.json', 'utf-8'));
-
-export let integer;
 
 export default {
   data: new SlashCommandBuilder()
@@ -46,25 +44,23 @@ export default {
     if (!interaction.member.voice.channel) return await interaction.reply({ content: t('voicePermission'), ephemeral: true });
     if (!interaction.member.roles.cache.has(djRole) && interaction.user.id !== ownerID && !interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild)) return interaction.reply({ content: t('rolePermission'), ephemeral: true });
 
-    integer = interaction.options.getInteger('int');
-    if (integer) {
-      if (integer < files.length) {
+    const integer = interaction.options.getInteger('int');
+    if (integer !== null && integer !== undefined) {
+      const trackCount = getQueueLength();
+      if (integer >= 0 && integer < trackCount) {
         await inputAudio(bot, integer);
-        await votes.clear();
-        return await interaction.reply({ content: t('nowPlayingFile', { audio }), ephemeral: true });
-      } else {
-        return await interaction.reply({ content: t('numBig', { files: files.length }), ephemeral: true });
+        return await interaction.reply({ content: t('nowPlayingFile', { audio: displayName(getCurrentFile()) }), ephemeral: true });
       }
+      return await interaction.reply({ content: t('numBig', { files: trackCount }), ephemeral: true });
     }
+
     if (playerStatus === 2) {
       return await interaction.reply({ content: t('statusStopped'), ephemeral: true });
-    } else {
-      if (isAudioStatePaused) {
-        toggleAudioState();
-        return await interaction.reply({ content: t('resumingMusic'), ephemeral: true });
-      } else {
-        return await interaction.reply({ content: t('resumedAlready'), ephemeral: true });
-      }
     }
+    if (isAudioStatePaused) {
+      toggleAudioState();
+      return await interaction.reply({ content: t('resumingMusic'), ephemeral: true });
+    }
+    return await interaction.reply({ content: t('resumedAlready'), ephemeral: true });
   }
 };

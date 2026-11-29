@@ -19,34 +19,33 @@
  *
  ***************************************************************************/
 import { EmbedBuilder } from 'discord.js';
-import { player } from './VoiceInitialization.js';
-import { updatePlaylist } from './PlayAudio.js';
 import { audioState } from './AudioControl.js';
+import { clearCurrentTrack, resetVotes } from './PlaybackState.js';
 import { readFileSync, writeFile } from 'node:fs';
-import { getVoiceConnection, VoiceConnectionStatus } from '@discordjs/voice';
+import { getVoiceConnection } from '@discordjs/voice';
 import i18next from '../Utilities/i18n.js';
 
 const { statusChannel, txtFile } = JSON.parse(readFileSync('./config.json', 'utf-8'));
-let fileData;
 const t = i18next.t;
 
 export async function destroyAudio(interaction) {
   if (txtFile) {
-    fileData = t('txtNothing');
-    writeFile('now-playing.txt', fileData, (err) => {
+    writeFile('now-playing.txt', t('txtNothing'), (err) => {
       if (err) { console.log(err); }
     });
   }
 
-  updatePlaylist('stop');
+  // Stop the resource, settle the state and drop any pending votes so a later
+  // /join starts from a clean slate.
   audioState(2);
+  clearCurrentTrack();
+  resetVotes();
 
-  const connection = getVoiceConnection(interaction.guild.id);
-  if (VoiceConnectionStatus.Ready) {
-    player.stop();
-    return connection.destroy();
-  }
+  const connection = interaction && interaction.guild ? getVoiceConnection(interaction.guild.id) : null;
+  if (connection) return connection.destroy();
+  return null;
 }
+
 export async function stopBot(bot, interaction) {
   const statusEmbed = new EmbedBuilder()
     .setAuthor({ name: bot.user.username, iconURL: bot.user.avatarURL() })

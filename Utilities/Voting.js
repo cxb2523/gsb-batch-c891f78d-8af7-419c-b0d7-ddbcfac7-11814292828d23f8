@@ -18,83 +18,71 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  ***************************************************************************/
-import { nextAudio, playerStatus, previousAudio } from '../AudioBackend/AudioControl.js';
 import { PermissionFlagsBits } from 'discord-api-types/v10';
 import { readFileSync } from 'node:fs';
-import { player } from '../AudioBackend/VoiceInitialization.js';
+import { nextAudio, previousAudio } from '../AudioBackend/AudioControl.js';
+import { playerStatus, resetVotes, syncVoteContext } from '../AudioBackend/PlaybackState.js';
 import i18next from '../Utilities/i18n.js';
 
 const { djRole, ownerID } = JSON.parse(readFileSync('./config.json', 'utf-8'));
 const t = i18next.t;
-export const votes = new Set();
-let nextCheck;
 
-async function commandCheck(interaction, bot) {
-  if (nextCheck) {
-    await interaction.reply({ content: t('musicNext') });
-    player.stop();
-    return await nextAudio(bot);
-  } else {
-    await previousAudio(bot, interaction);
+// Every skip is expressed as a direction plus the track it applies to. This is
+// the exact same (direction, track) pair the vote tally is scoped to, so a vote
+// cast for "next" can never be counted as "previous", and a tally can never
+// survive into the next track.
+async function skip(interaction, bot, direction) {
+  // Clear the tally: either the skip happened (so votes are gone), or the
+  // direction changed (so the old tally was for the wrong action).
+  resetVotes();
+  if (direction === 'previous') {
+    return await previousAudio(bot, interaction);
   }
+  await interaction.reply({ content: t('musicNext') });
+  return await nextAudio(bot);
 }
 
 export async function voteSkip(interaction, bot) {
-  if (interaction.commandName === 'next') {
-    if (nextCheck !== true) {
-      // Reset the votes if the current value of nextCheck is different from the command being executed
-      votes.clear();
-    }
-    nextCheck = true;
-  } else if (interaction.commandName === 'previous') {
-    if (nextCheck !== false) {
-      // Reset the votes if the current value of nextCheck is different from the command being executed
-      votes.clear();
-    }
-    nextCheck = false;
-  }
+  const direction = interaction.commandName; // 'next' or 'previous'
+  const subcommand = interaction.options.getSubcommand();
 
-  if (interaction.options.getSubcommand() === 'vote') {
+  if (subcommand === 'vote') {
+    // Scope the tally to this direction + current track; switching either one
+    // discards whatever was collected before.
+    const votes = syncVoteContext(direction);
+
     // Get the members of the voice channel who have not voted yet
     const voiceChannel = interaction.member.voice.channel;
     const members = voiceChannel.members.filter(m => !votes.has(m.id) && !m.user.bot);
-
-    // Calculate the number of votes required to skip the audio track
     const votesRequired = Math.ceil(members.size / 2);
 
-    // Check if the message author has already voted
     if (votes.has(interaction.user.id)) {
-      return interaction.reply({ content: t('alreadyVoted', votesRequired), ephemeral: true });
+      return interaction.reply({ content: t('alreadyVoted', { votesRequired }), ephemeral: true });
     }
 
-    if (playerStatus === 0 || playerStatus === 1) {
-      // Add the message author to the set of members who have voted
-      votes.add(interaction.user.id);
-      if (votes.size >= votesRequired) {
-        console.log(t('enoughVotes'));
-        // Reset the number of votes
-        votes.clear();
-        // Do something to skip the audio track here (e.g. player.stop())
-        await commandCheck(interaction, bot);
-      } else {
-        // Send a message with the number of votes needed to skip the audio track
-        console.log(t('votesNeeded', { votesRequired: votesRequired - 1 }));
-        await interaction.reply({ content: t('votesNeeded', { votesRequired: votesRequired - 1 }) });
-      }
-    } else if (playerStatus === 2) {
+    if (playerStatus !== 0 && playerStatus !== 1) {
       return await interaction.reply({ content: t('playerStopped'), ephemeral: true });
     }
+
+    votes.add(interaction.user.id);
+    if (votes.size >= votesRequired) {
+      console.log(t('enoughVotes'));
+      return await skip(interaction, bot, direction);
+    }
+    console.log(t('votesNeeded', { votesRequired: votesRequired - 1 }));
+    return await interaction.reply({ content: t('votesNeeded', { votesRequired: votesRequired - 1 }) });
   }
 
-  if (interaction.options.getSubcommand() === 'force') {
-    if (!interaction.member.roles.cache.has(djRole) && interaction.user.id !== ownerID && !interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild)) return interaction.reply({ content: t('rolePermission'), ephemeral: true });
+  if (subcommand === 'force') {
+    if (!interaction.member.roles.cache.has(djRole) && interaction.user.id !== ownerID && !interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild)) {
+      return interaction.reply({ content: t('rolePermission'), ephemeral: true });
+    }
     console.log(t('forceSkip'));
-    if (playerStatus === 0 || playerStatus === 1) {
-      votes.clear();
-      // Do something to skip the audio track here (e.g. player.stop())
-      await commandCheck(interaction, bot);
-    } else if (playerStatus === 2) {
+    if (playerStatus !== 0 && playerStatus !== 1) {
       return await interaction.reply({ content: t('playerStopped'), ephemeral: true });
     }
+    return await skip(interaction, bot, direction);
   }
+
+  return null;
 }

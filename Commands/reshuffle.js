@@ -23,10 +23,9 @@ import { SlashCommandBuilder } from 'discord.js';
 import { shufflePlaylist } from '../AudioBackend/QueueSystem.js';
 import { PermissionFlagsBits } from 'discord-api-types/v10';
 import { readFileSync } from 'node:fs';
-import { audioState, playerStatus } from '../AudioBackend/AudioControl.js';
+import { playerStatus } from '../AudioBackend/AudioControl.js';
 import i18next from '../Utilities/i18n.js';
 
-// import config from './config.json' assert {type: 'json'}
 const { shuffle, djRole, ownerID } = JSON.parse(readFileSync('./config.json', 'utf-8'));
 const t = i18next.t;
 export default {
@@ -37,11 +36,9 @@ export default {
     if (!interaction.member.voice.channel) return await interaction.reply({ content: t('voicePermission'), ephemeral: true });
     if (!interaction.member.roles.cache.has(djRole) && interaction.user.id !== ownerID && !interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild)) return interaction.reply({ content: t('rolePermission'), ephemeral: true });
     if (playerStatus === 2) return await interaction.reply({ content: t('playerStopped'), ephemeral: true });
-    async function shuffleDetected(bot) {
-      await interaction.reply({ content: t('reshufflePlaylist'), ephemeral: true });
-      await audioState(2);
-      await shufflePlaylist(bot);
-    }
-    return (shuffle) ? await shuffleDetected(bot) : await interaction.reply({ content: t('reShuffleDisabled'), ephemeral: true });
+    if (!shuffle) return await interaction.reply({ content: t('reShuffleDisabled'), ephemeral: true });
+
+    await interaction.reply({ content: t('reshufflePlaylist'), ephemeral: true });
+    return await shufflePlaylist(bot);
   }
 };

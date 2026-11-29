@@ -22,7 +22,7 @@
 import { EmbedBuilder, SlashCommandBuilder } from 'discord.js';
 import { readdir } from 'node:fs';
 import i18next from '../Utilities/i18n.js';
-import { files as queuedFiles } from '../AudioBackend/AudioControl.js';
+import { getQueue } from '../AudioBackend/PlaybackState.js';
 
 const musicFolder = './music';
 const t = i18next.t;
@@ -66,7 +66,7 @@ export default {
     };
 
     if (queue) {
-      listTracks(queuedFiles);
+      listTracks(getQueue());
     } else {
       readdir(musicFolder, (err, files) => {
         if (err) {

@@ -19,16 +19,39 @@
  *
  ***************************************************************************/
 import { readFileSync } from 'node:fs';
-import { createAudioPlayer, joinVoiceChannel, VoiceConnectionStatus, AudioPlayerStatus } from '@discordjs/voice';
-import { nextAudio } from './AudioControl.js';
+import { joinVoiceChannel, VoiceConnectionStatus, AudioPlayerStatus } from '@discordjs/voice';
+import { player } from './Player.js';
+import { handleResourceIdle, handleResourceError } from './AudioControl.js';
 import { shufflePlaylist, orderPlaylist } from './QueueSystem.js';
-import { votes } from '../Utilities/Voting.js';
 import i18next from '../Utilities/i18n.js';
 
 const { voiceChannel, shuffle } = JSON.parse(readFileSync('./config.json', 'utf-8'));
-export const player = createAudioPlayer();
 const t = i18next.t;
+
+let listenersAttached = false;
+
+export function attachPlayerListeners(bot) {
+  if (listenersAttached) return;
+  listenersAttached = true;
+
+  // handleResourceIdle/handleResourceError only act on the resource that is
+  // currently active and forget it as they advance, so a single finished or
+  // failed track advances the queue exactly once even when the player emits
+  // both an error and an Idle event.
+  player.on('error', error => {
+    console.error(error);
+    handleResourceError(bot, error);
+  });
+
+  player.on(AudioPlayerStatus.Idle, oldState => {
+    console.log(t('musicsFinished'));
+    handleResourceIdle(bot, oldState);
+  });
+}
+
 export async function voiceInit(bot) {
+  attachPlayerListeners(bot);
+
   bot.channels.fetch(voiceChannel).then(async channel => {
     const connection = joinVoiceChannel({
       channelId: channel.id,
@@ -47,17 +70,6 @@ export async function voiceInit(bot) {
 
     connection.on(VoiceConnectionStatus.Destroyed, () => {
       console.log(t('voiceDestroyed'));
-    });
-
-    player.on('error', error => {
-      console.error(error);
-      nextAudio(bot);
-    });
-
-    player.on(AudioPlayerStatus.Idle, () => {
-      console.log(t('musicsFinished'));
-      votes.clear();
-      nextAudio(bot);
     });
 
     return connection.subscribe(player);

@@ -18,9 +18,10 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  ***************************************************************************/
-import { playAudio, updatePlaylist } from './PlayAudio.js';
-import { files } from './AudioControl.js';
+import { playIndex } from './PlayAudio.js';
+import { originalQueue, setQueue, resetVotes, getQueue } from './PlaybackState.js';
 import i18next from '../Utilities/i18n.js';
+
 const t = i18next.t;
 
 function shuffleArray(array) {
@@ -29,24 +30,40 @@ function shuffleArray(array) {
     const j = Math.floor(Math.random() * (i + 1));
     [array[i], array[j]] = [array[j], array[i]];
   }
+  return array;
 }
+
+// Replaces the queue and plays the first track from it. Used at startup, when
+// repeating and when reshuffling, so all three share one code path.
+export async function startQueue(bot, { shuffle = false } = {}) {
+  const next = originalQueue.slice();
+  if (shuffle) shuffleArray(next);
+  setQueue(next);
+  resetVotes();
+  return await playIndex(bot, 0);
+}
+
 export async function orderPlaylist(bot) {
   console.log(t('musicPlayOrder'));
-  updatePlaylist('reset');
-  console.log(files);
-  return await playAudio(bot);
+  return await startQueue(bot, { shuffle: false });
 }
 
 export async function shufflePlaylist(bot) {
   console.log(t('musicShuffling'));
-  shuffleArray(files);
   console.log(t('musicPlayShuffle'));
-  updatePlaylist('reset');
-  console.log(files);
-  return await playAudio(bot);
+  return await startQueue(bot, { shuffle: true });
 }
 
-export async function inputAudio(bot) {
-  updatePlaylist('input');
-  return await playAudio(bot);
+// Restarts the queue after it reached the end while repeat is enabled.
+export async function restartQueue(bot, shuffle) {
+  return await startQueue(bot, { shuffle: Boolean(shuffle) });
+}
+
+// Plays a specific track by its position in the live queue. Manual selection
+// goes through the same queue/index pair as every other navigation path, so a
+// following "next" continues from the track that is actually playing.
+export async function inputAudio(bot, index) {
+  if (!Number.isInteger(index) || index < 0 || index >= getQueue().length) return null;
+  resetVotes();
+  return await playIndex(bot, index);
 }

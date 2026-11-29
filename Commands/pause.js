@@ -36,13 +36,11 @@ export default {
 
     if (playerStatus === 2) {
       return await interaction.reply({ content: t('alreadyLeave'), ephemeral: true });
-    } else {
-      if (!isAudioStatePaused) {
-        toggleAudioState();
-        return await interaction.reply({ content: t('pausingMusic'), ephemeral: true });
-      } else {
-        return await interaction.reply({ content: t('pausedAlready'), ephemeral: true });
-      }
     }
+    if (!isAudioStatePaused) {
+      toggleAudioState();
+      return await interaction.reply({ content: t('pausingMusic'), ephemeral: true });
+    }
+    return await interaction.reply({ content: t('pausedAlready'), ephemeral: true });
   }
 };

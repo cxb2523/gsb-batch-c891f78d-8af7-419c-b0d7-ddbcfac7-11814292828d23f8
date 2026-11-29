@@ -18,55 +18,71 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  ***************************************************************************/
-import { readdirSync, readFileSync } from 'node:fs';
-import { shufflePlaylist, orderPlaylist } from './QueueSystem.js';
-import { playAudio, currentTrack, updatePlaylist } from './PlayAudio.js';
-import { player } from './VoiceInitialization.js';
+import { readFileSync } from 'node:fs';
+import { player, stopPlayback } from './Player.js';
+import { playIndex } from './PlayAudio.js';
+import { restartQueue } from './QueueSystem.js';
+import {
+  getQueueLength,
+  getCurrentIndex,
+  getActiveResource,
+  setPlayerStatus,
+  clearCurrentTrack,
+  finishPlayback,
+  resetVotes,
+  isAudioStatePaused as isPaused
+} from './PlaybackState.js';
 import i18next from '../Utilities/i18n.js';
-const t = i18next.t;
 
 const { shuffle, repeat } = JSON.parse(readFileSync('./config.json', 'utf-8'));
-export const files = readdirSync('music');
-export let playerState;
-export let playerStatus;
-export let isAudioStatePaused;
+const t = i18next.t;
 
-let totalTrack = files.length;
+// Re-exported so the commands keep importing their status from one place.
+export {
+  playerStatus,
+  isAudioStatePaused
+} from './PlaybackState.js';
 
+// The end of the queue. With repeat on we rebuild the queue (shuffled or in
+// order) and start again; otherwise we settle into the stopped state and drop
+// every outstanding vote.
 async function repeatCheck(bot) {
   if (repeat) {
     console.log(t('musicRepeatingFinished'));
-    totalTrack = files.length;
-    return (shuffle) ? await shufflePlaylist(bot) : await orderPlaylist(bot);
-  } else {
-    console.log(t('musicPlaylistFinished'));
-    updatePlaylist('stop');
-    audioState(2);
+    return await restartQueue(bot, shuffle);
   }
+  console.log(t('musicPlaylistFinished'));
+  stopPlayback();
+  setPlayerStatus(2);
+  clearCurrentTrack();
+  resetVotes();
+  return null;
 }
 
 export async function nextAudio(bot) {
-  if (currentTrack >= totalTrack - 1) {
-    await repeatCheck(bot);
-  } else {
-    updatePlaylist('next');
-    return await playAudio(bot);
+  const queueLength = getQueueLength();
+  const index = getCurrentIndex();
+  if (queueLength === 0) return null;
+  if (index >= queueLength - 1) {
+    return await repeatCheck(bot);
   }
+  return await playIndex(bot, index + 1);
 }
 
 export async function previousAudio(bot, interaction) {
-  if (currentTrack <= 0) {
-    return await interaction.reply({ content: t('previousBeginningPlaylist'), ephemeral: true });
-  } else {
-    await interaction.reply({ content: t('musicPrevious') });
-    player.stop();
-    updatePlaylist('back');
-    return await playAudio(bot);
+  const index = getCurrentIndex();
+  if (index <= 0) {
+    if (interaction) {
+      return await interaction.reply({ content: t('previousBeginningPlaylist'), ephemeral: true });
+    }
+    return null;
   }
+  if (interaction) await interaction.reply({ content: t('musicPrevious') });
+  return await playIndex(bot, index - 1);
 }
 
 export function toggleAudioState() {
-  if (isAudioStatePaused) {
+  if (isPaused) {
     audioState(0);
   } else {
     audioState(1);
@@ -76,23 +92,41 @@ export function toggleAudioState() {
 export function audioState(state) {
   switch (state) {
     case 0:
-      playerState = t('playPlayerState');
-      playerStatus = 0;
-      isAudioStatePaused = false;
-      player.unpause();
+      if (getActiveResource()) player.unpause();
+      setPlayerStatus(0);
       break;
     case 1:
-      playerState = t('pausePlayerState');
-      playerStatus = 1;
-      isAudioStatePaused = true;
-      player.pause();
+      if (getActiveResource()) player.pause();
+      setPlayerStatus(1);
       break;
     case 2:
-      playerState = t('stopPlayerState');
-      playerStatus = 2;
-      totalTrack = files.length;
-      isAudioStatePaused = true;
-      player.stop();
+      stopPlayback();
+      setPlayerStatus(2);
+      resetVotes();
       break;
   }
+}
+
+// --- Player event handling -------------------------------------------------
+// Both handlers only advance when the event belongs to the resource we last
+// handed to the player. A stale Idle/error from a resource that was already
+// replaced (or intentionally stopped) is ignored, so one finished track can
+// never advance the queue more than once.
+export async function handleResourceIdle(bot, oldState) {
+  if (!oldState || oldState.resource !== getActiveResource()) return;
+  finishPlayback();
+  resetVotes();
+  await nextAudio(bot);
+}
+
+export async function handleResourceError(bot, error) {
+  const active = getActiveResource();
+  // Nothing is playing (or it was already handled): never auto-advance.
+  if (!active) return;
+  // An error with an identifiable resource only counts if it is the active one.
+  const resource = error && error.resource;
+  if (resource && resource !== active) return;
+  finishPlayback();
+  resetVotes();
+  await nextAudio(bot);
 }
