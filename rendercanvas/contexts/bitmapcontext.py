@@ -49,6 +49,9 @@ class BitmapContext(BaseContext):
         to produce a pixelated visualization.
         """
 
+        if self._is_closed:
+            raise RuntimeError("Cannot set a bitmap on a closed context.")
+
         arr = np.asarray(bitmap)
 
         # Check dtype
@@ -115,6 +118,10 @@ class BitmapContextToBitmap(BitmapContext):
         }
 
     def _rc_close(self):
+        if self._is_closed:
+            return
+        super()._rc_close()
+        # Drop the bitmap so its buffer is released with the context.
         self._bitmap_and_format = None
 
 
@@ -177,6 +184,9 @@ class BitmapContextToScreen(BitmapContext):
         return present_feedback
 
     def _rc_close(self):
+        if self._is_closed:
+            return
+        super()._rc_close()
         self._bitmap_and_format = None
         if self._wgpu_context is not None:
             self._wgpu_context.unconfigure()

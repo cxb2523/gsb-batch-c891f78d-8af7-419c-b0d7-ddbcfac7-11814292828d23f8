@@ -274,6 +274,10 @@ class BaseRenderCanvas:
 
         # Note that this method is analog to HtmlCanvas.getContext(), except with different context types.
 
+        # A closed canvas no longer accepts new contexts, nor new drawing or presenting.
+        if self.__is_closed:
+            raise RuntimeError("Cannot get a context from a closed canvas.")
+
         context_name = None
         context_class = None
 
@@ -473,6 +477,9 @@ class BaseRenderCanvas:
                 function. If not given or None, the last set draw function is used.
 
         """
+        # A closed canvas does not accept new draws.
+        if self.__is_closed:
+            return
         if draw_function is not None:
             self._draw_frame = draw_function
         if self.__scheduler is not None:
@@ -489,6 +496,9 @@ class BaseRenderCanvas:
         this, consider using a timer. Nevertheless, sometimes you just want to force
         a draw right now.
         """
+        # A closed canvas does not accept new draws.
+        if self.__is_closed:
+            return
         if self.__is_drawing:
             raise RuntimeError("Cannot force a draw while drawing.")
         if self._present_to_screen:
@@ -547,6 +557,14 @@ class BaseRenderCanvas:
 
     def _draw_and_present(self, *, force_sync: bool):
         """Draw the frame and init the presentation."""
+
+        # A closed canvas no longer accepts new drawing or presenting. Any
+        # asynchronous presentation that was initiated before the close is
+        # handled separately (see _finish_present()).
+        if self.__is_closed:
+            if self.__scheduler is not None:
+                self.__scheduler.on_cancel_draw()
+            return
 
         # Re-entrant drawing is problematic. Let's actively prevent it.
         if self.__is_drawing:
@@ -625,6 +643,13 @@ class BaseRenderCanvas:
     def _finish_present(self, result):
         """Wrap up the presentation process."""
 
+        # This may be invoked from the completion callback of an asynchronous
+        # presentation that was still in flight when the canvas got closed. In
+        # that case the frame must be discarded: it must not touch the (already
+        # torn-down) canvas, present-path, or scheduler.
+        if self.__is_closed:
+            return
+
         with log_exception("Present finish error"):
             method = result.pop("method", "unknown")
             if method in ("skip", "screen"):
@@ -635,11 +660,14 @@ class BaseRenderCanvas:
                 # Pass the result to the literal present method
                 func = getattr(self, f"_rc_present_{method}")
                 func(**result)
-                # Now the backend must repaint to show the new image
-                self._rc_request_paint()
+                # Now the backend must repaint to show the new image.
+                # The present-callback may have closed the canvas; there is
+                # nothing left to repaint in that case.
+                if not self.__is_closed:
+                    self._rc_request_paint()
 
         # Notify the scheduler
-        if self.__scheduler is not None:
+        if self.__scheduler is not None and not self.__is_closed:
             frame_time = self.__scheduler.on_draw_done()
 
             # Maybe update title
@@ -689,6 +717,11 @@ class BaseRenderCanvas:
             return
         self.__is_closed = True
         errors = []
+        # Let the scheduler know immediately, so a frame that is waiting on an
+        # in-flight (possibly asynchronous) presentation is cancelled and the
+        # scheduling task does not start new draws.
+        if self.__scheduler is not None:
+            self.__scheduler.on_canvas_close()
         # Unregister
         loop = None
         if self._rc_canvas_group is not None:
@@ -701,7 +734,9 @@ class BaseRenderCanvas:
             errors.append(err)
         # Clear the draw-function, to avoid it holding onto e.g. wgpu objects.
         self._draw_frame = None  # type: ignore
-        # Clear the canvas context too.
+        # Close the canvas context too. This cancels any in-flight asynchronous
+        # presentation, and releases its buffers. A presentation that still
+        # completes afterwards is safely discarded via _finish_present().
         try:
             if self._canvas_context is not None:
                 self._canvas_context._rc_close()  # type: ignore

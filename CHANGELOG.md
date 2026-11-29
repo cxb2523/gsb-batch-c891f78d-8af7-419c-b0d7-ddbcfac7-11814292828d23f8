@@ -13,6 +13,13 @@ Possible sections in each release:
 * Security: in case of vulnerabilities.
 
 
+## Unreleased
+
+### Fixed
+
+* Make closing a canvas safe while an asynchronous bitmap presentation is in flight: a closed canvas no longer accepts new drawing or presenting, in-flight downloads are canceled and their buffers released (or their result is safely discarded when they still complete), `close()` is idempotent, and each context's `_rc_close()` runs at most once.
+
+
 ## [3.0.1](https://github.com/pygfx/rendercanvas/releases/tag/3.0.1) - 19-11-2026
 
 ### Fixed

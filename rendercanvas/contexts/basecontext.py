@@ -23,6 +23,10 @@ class BaseContext:
         self._wgpu_context = None
         # Configuration dict for the backend to influence the present process (only for bitmap present)
         self._present_params = {}
+        # Whether this context has been closed. Once closed, it no longer
+        # accepts new presents, and in-flight asynchronous presents are either
+        # cancelled or safely discarded when they complete.
+        self._is_closed = False
 
     def __repr__(self):
         return f"<rendercanvas.contexts.{self.__class__.__name__} object at {hex(id(self))}>"
@@ -122,8 +126,12 @@ class BaseContext:
         self._present_params = present_params
 
     def _rc_close(self):
-        """Close context and release resources. Called by the canvas when it's closed."""
-        pass
+        """Close context and release resources. Called by the canvas when it's closed.
+
+        This is idempotent: subclasses that override it should call ``super()._rc_close()``
+        (or otherwise honor ``self._is_closed``) so the actual cleanup runs only once.
+        """
+        self._is_closed = True
 
 
 class PseudoCanvasForWgpuPy:

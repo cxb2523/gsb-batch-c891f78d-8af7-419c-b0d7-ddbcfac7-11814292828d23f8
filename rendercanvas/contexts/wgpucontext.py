@@ -171,6 +171,9 @@ class WgpuContextToScreen(WgpuContext):
         return {"method": "screen"}
 
     def _rc_close(self):
+        if self._is_closed:
+            return
+        super()._rc_close()
         if self._wgpu_context is not None:
             wgpu_context, self._wgpu_context = self._wgpu_context, None
             wgpu_context.unconfigure()
@@ -303,10 +306,16 @@ class WgpuContextToBitmap(WgpuContext):
             )
 
         # (re)create downloader
+        if self._downloader is not None:
+            # Replace an existing downloader cleanly: cancel any in-flight
+            # download and release its buffer before dropping it.
+            self._downloader.close()
         self._downloader = ImageDownloader(config["device"], self._context_buffer_usage)
 
     def _unconfigure(self) -> None:
         self._drop_texture()
+        if self._downloader is not None:
+            self._downloader.close()
         self._downloader = None
 
     def _get_current_texture(self):
@@ -334,7 +343,7 @@ class WgpuContextToBitmap(WgpuContext):
         return self._texture
 
     def _rc_present(self, *, force_sync: bool = False) -> dict:
-        if not self._texture:
+        if self._is_closed or not self._texture:
             return {"method": "skip"}
         if force_sync:
             return self._downloader.do_sync_download(
@@ -347,7 +356,16 @@ class WgpuContextToBitmap(WgpuContext):
             return {"method": "async", "awaitable": awaitable}
 
     def _rc_close(self):
+        if self._is_closed:
+            return
+        super()._rc_close()
+        # Cancel any in-flight asynchronous download and release its buffer,
+        # so a completion callback that arrives later cannot touch the released
+        # texture/context. The canvas discards a frame that still completes.
         self._drop_texture()
+        if self._downloader is not None:
+            self._downloader.close()
+        self._downloader = None
 
 
 class ImageDownloader:
@@ -372,17 +390,61 @@ class ImageDownloader:
         self._awaitable = None
         self._action = None
         self._time_since_size_ok = 0
+        self._is_closed = False
+
+    def close(self):
+        """Cancel any in-flight download and release the copy-buffer.
+
+        After closing, the downloader no longer accepts new downloads. A
+        download whose map-operation still completes afterwards resolves to a
+        canceled action, i.e. its result is safely discarded and the released
+        canvas/context is never touched. This method is idempotent.
+        """
+        if self._is_closed:
+            return
+        self._is_closed = True
+
+        # Cancel the in-flight action and settle/unmap the pending buffer so it
+        # can be released. Any failure here is logged but must not break the
+        # close flow of the canvas.
+        try:
+            self._clear_pending_download()
+        except Exception as err:
+            logger.warning(f"Error while canceling an in-flight image download: {err}")
+
+        # Drop our references; the action is also referenced by the GPU promise,
+        # but it is canceled so its completion is a no-op.
+        self._action = None
+        self._awaitable = None
+        if self._buffer is not None:
+            try:
+                release = getattr(self._buffer, "_release", None)
+                if release is not None:
+                    release()
+            except Exception as err:
+                logger.warning(
+                    f"Error while releasing the image download buffer: {err}"
+                )
+            self._buffer = None
 
     def _clear_pending_download(self):
-        if self._action is not None:
-            self._action.cancel()
-        if self._awaitable is not None:
-            if self._buffer.map_state == "pending":
-                self._awaitable.sync_wait()
-            if self._buffer.map_state == "mapped":
-                self._buffer.unmap()
+        action = self._action
+        if action is not None:
+            action.cancel()
+        awaitable = self._awaitable
+        buffer = self._buffer
+        if awaitable is not None and buffer is not None:
+            if buffer.map_state == "pending":
+                awaitable.sync_wait()
+            if buffer.map_state == "mapped":
+                buffer.unmap()
+        self._action = None
+        self._awaitable = None
 
     def _get_awaitable_for_download(self, texture, present_params=None):
+        if self._is_closed:
+            raise RuntimeError("Cannot start an image download on a closed downloader.")
+
         # First clear any pending downloads.
         # This covers cases when switching between ``force_draw()`` and normal rendering.
         self._clear_pending_download()
@@ -404,11 +466,15 @@ class ImageDownloader:
         self._awaitable = awaitable
 
     def initiate_download(self, texture, present_params):
+        if self._is_closed:
+            raise RuntimeError("Cannot start an image download on a closed downloader.")
         self._get_awaitable_for_download(texture, present_params)
         self._awaitable.then(self._action.resolve)
         return self._action
 
     def do_sync_download(self, texture, present_params):
+        if self._is_closed:
+            raise RuntimeError("Cannot start an image download on a closed downloader.")
         # Start a fresh download
         self._get_awaitable_for_download(texture)
 
@@ -484,7 +550,12 @@ class AsyncImageDownloadAction:
         return self._buffer is not None
 
     def cancel(self):
+        # Detach from the buffer and drop the completion callbacks. The latter
+        # matters when the download is canceled by a close(): the callbacks
+        # (which lead back to the now-closed canvas) must not fire when the GPU
+        # promise resolves, and should not keep the canvas alive in the meantime.
         self._buffer = None
+        self._callbacks = []
 
     def then(self, callback):
         self._callbacks.append(callback)

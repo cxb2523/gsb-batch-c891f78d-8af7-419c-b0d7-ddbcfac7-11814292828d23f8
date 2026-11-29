@@ -216,6 +216,20 @@ class Scheduler:
             self._ready_for_present.set()
             self._ready_for_present = None
 
+    def on_canvas_close(self):
+        """Called when the canvas is being closed.
+
+        Cancel any frame that is in flight (including a frame that is waiting
+        on an asynchronous presentation) by releasing the event that the
+        scheduling task is waiting on. The task then detects the closed canvas
+        on its next tick and stops. Also make sure no stale draw-request can
+        trigger another draw.
+        """
+        self._draw_requested = False
+        if self._ready_for_present is not None:
+            self._ready_for_present.set()
+            self._ready_for_present = None
+
     def on_about_to_draw(self):
         self._draw_requested = False
 
