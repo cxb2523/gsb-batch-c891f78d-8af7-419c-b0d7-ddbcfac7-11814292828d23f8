@@ -161,6 +161,15 @@ def render(song: Song, tm: TimeMap, stem: str | None = None) -> Path:
     out = song_dir(song.id) / f"render-{_hash(tm)}{'-' + stem if stem else ''}.wav"
     if out.exists():
         return out
+    # A stem render reads vocals.opus/instrumental.opus for seconds: register the song so
+    # stems.prune() (another song's split finishing meanwhile) can't delete them under us.
+    if stem:
+        with stems.using(song.id):
+            return _render(song, tm, stem, out)
+    return _render(song, tm, stem, out)
+
+
+def _render(song: Song, tm: TimeMap, stem: str | None, out: Path) -> Path:
     y, sr = _trimmed(audio_path(song.id), tm)
     o_start = tm.points[0][0]
     # Measured on the song's own (trimmed) audio, before stretching: stretching doesn't change

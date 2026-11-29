@@ -15,15 +15,22 @@ class Worker:
     # use 2 threads (download in parallel with analyze).
     def __init__(self, get_state: Callable[[], tuple[list[Song], list[str], str, set[str]]],
                  on_change: Callable[[], None] = lambda: None, seed: int = 0,
-                 stems_wanted: Callable[[], list[str]] = list):
+                 stems_wanted: Callable[[], list[str]] = list,
+                 stems_keep: Callable[[], set[str]] | None = None):
         # get_state -> (pool, upcoming ids, active genre, played ids); the server owns all four.
         self.get_state = get_state
         self.on_change = on_change
         # Ready songs that should have vocal/instrumental stems, most urgent first (ON AIR, then the
         # next few). Separate from get_state: stems are optional extras, not part of "ready".
         self.stems_wanted = stems_wanted
+        # The "wanted right now" set for pruning, computed by the engine from the live session
+        # (playing, Up next, separating, rendering). None falls back to stems_wanted (tests).
+        self.stems_keep = stems_keep
         # Songs whose separation failed this run: never retried in a loop (a restart retries).
         self.stems_failed: set[str] = set()
+        # The song whose stems are being written right now (at most one: one worker thread). The
+        # engine's keep set includes it; stems.busy() protects it inside the module too.
+        self.separating: set[str] = set()
         # Fixed seed per instance: the "rest of the queue" order is random but reproducible in tests.
         self._rng = random.Random(seed)
         self._wake = threading.Event()
@@ -120,15 +127,32 @@ class Worker:
     def next_stems(self) -> str | None:
         return next((i for i in self.stems_wanted() if i not in self.stems_failed and not stems.has(i)), None)
 
+    def _keep_set(self) -> set[str]:
+        """The songs prune() must spare, per the current session state. The engine owns the full
+        computation (playing, the next few, separating, rendering); without a stems_keep callback
+        the wanted list alone is the best available answer."""
+        if self.stems_keep is not None:
+            return set(self.stems_keep())
+        return set(self.stems_wanted())
+
     def _stems(self, sid: str) -> None:
+        ok = False
+        self.separating.add(sid)
         try:
             stems.separate(sid)
-            stems.prune(set(self.stems_wanted()))
+            ok = True
         except Exception:
             # A failed split only means "no Voice/Beat, no Vocal swap" for this song: playback
-            # never depends on stems, so log it, remember it, and carry on.
+            # never depends on stems, so log it, remember it, and carry on. separate() already
+            # discarded the half-written files; no prune runs (nothing new was added).
             log.exception("stems failed for %s", sid)
             self.stems_failed.add(sid)
+        finally:
+            self.separating.discard(sid)
+        if ok:
+            # Only after the full set (incl. stems.json) is on disk: pruning at separation start
+            # could delete stems another song is rendering with, and never sees this song anyway.
+            stems.prune(self._keep_set())
         self.on_change()
 
     # --- one song --------------------------------------------------------------

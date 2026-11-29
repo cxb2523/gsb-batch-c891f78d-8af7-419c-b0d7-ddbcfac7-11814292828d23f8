@@ -207,7 +207,8 @@ class Engine:
         # The MCP button, toast and Activity log (mcp_activity.py); in /api/state as `mcp`.
         self.mcp = mcp_activity.Activity()
         # Created here, started by the server lifespan (tests never start it).
-        self.worker = jobs.Worker(self.get_state, on_change=self._on_worker_change, stems_wanted=self.stems_wanted)
+        self.worker = jobs.Worker(self.get_state, on_change=self._on_worker_change,
+                                  stems_wanted=self.stems_wanted, stems_keep=self.stems_keep)
         with LOCK:
             self._load_session()
             self._recompute()
@@ -235,6 +236,18 @@ class Engine:
             by = {s.id: s for s in self.pool}
             ids = ([self.playing] if self.playing else []) + self.upcoming[: config.STEMS_AHEAD]
             return [i for i in dict.fromkeys(ids) if i in by and by[i].status == "ready"]
+
+    def stems_keep(self) -> set[str]:
+        """The songs whose stems must survive the next prune(), from THIS session's live state:
+        the ON AIR song, the first few Up next, the song the worker is separating now, and every
+        song a render is reading stems for (Voice/Beat switch, Vocal swap). Passed into the worker;
+        the stems module never has to guess what's wanted."""
+        with LOCK:
+            ids = ([self.playing] if self.playing else []) + list(self.upcoming[: config.STEMS_AHEAD])
+            keep = {i for i in ids if i}
+        keep |= self.worker.separating  # a split in flight: its freshly written set is never pruned
+        keep |= stems.busy()            # separations/renders tracked inside the stems module
+        return keep
 
     def _stems_status(self, sid: str, wanted: list[str]) -> str | None:
         """Up next's quiet stems icon: "ready" | "preparing" | "failed" | None (not near enough)."""
