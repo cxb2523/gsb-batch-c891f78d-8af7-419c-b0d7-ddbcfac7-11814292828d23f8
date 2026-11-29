@@ -33,8 +33,8 @@ Unlike Canva or Adobe Express, this runs entirely on your own infrastructure. No
 - **Backgrounds** — solid colors, gradients, uploaded images
 - **Canvas sizes** — LinkedIn Square (1080x1080), LinkedIn Carousel (1080x1350), LinkedIn Landscape (1200x627), LinkedIn Portrait (1200x1500), Instagram Story (1080x1920)
 - **Undo/Redo** — full history with keyboard shortcuts (Cmd+Z / Cmd+Shift+Z)
-- **Carousel PDF export**: every page in one multi-page PDF, the only format LinkedIn accepts for a swipeable carousel
-- **2x PNG export**: this page or every page, at exactly 2x the design size on any display
+- **Carousel PDF export**: every page in one multi-page PDF, the only format LinkedIn accepts for a swipeable carousel. Each page keeps its own size and aspect ratio
+- **2x PNG export**: this page or every page, at exactly 2x the design size on any display. Export waits for a page's canvas to be mounted and sized, so a page that was just added or a design that was just switched to never exports blank or at the wrong size
 - **Auto-save** — designs persist to SQLite with debounced saves
 - **Dual-mode UI** — human-optimized + AI-agent-optimized (`?agent=true`)
 
@@ -101,6 +101,19 @@ curl -X PUT http://localhost:3006/api/designs/1 \
 
 AI assistants with browser access can also use it to visually interact with the editor — navigate, click templates, edit text, and export PNGs.
 
+### Export behaviour and tests
+
+Each page's export size is read from that page's own Fabric canvas, never from
+the editor's shared frame, so a multi-page design with different page sizes
+exports each PDF page at its own aspect ratio. An export waits for a page's
+canvas to register and receive its frame before rendering it; a page that never
+becomes ready is skipped rather than written blank.
+
+```bash
+pnpm test              # unit tests, including multi-page export cases
+pnpm sample:export     # run the export code locally and print PDF/PNG sizes
+```
+
 ## Tech Stack
 
 | Layer | Technology |
@@ -136,6 +149,8 @@ src/
     hooks/
       use-canvas.ts   — Fabric.js state, undo/redo, zoom, export
       use-designs.ts  — Designs CRUD + auto-save + template loading
+    lib/
+      export.ts       — Per-page 2x PNG and multi-page PDF export
     components/
       editor.tsx        — Main layout (toolbar + sidebars + canvas)
       home.tsx          — Home screen: templates and recent designs

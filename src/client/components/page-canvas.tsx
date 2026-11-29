@@ -26,7 +26,7 @@ export function PageCanvas({revision, ...props}: PageCanvasProps & {revision: nu
 }
 
 function FabricPage({page, width, height, scrollAreaRef, onActivate, saved}: PageCanvasProps & {saved: {current: SavedSelection}}) {
-  const { registerCanvas, unregisterCanvas, canvasReady, pageView, editors, activePageId } = useEditor();
+  const { registerCanvas, unregisterCanvas, canvasReady, pageView, editors, activePageId, canvasFrameChanged } = useEditor();
   const canvasElRef = useRef<HTMLCanvasElement>(null);
   const fabricRef = useRef<fabric.Canvas | null>(null);
   const [markers, setMarkers] = useState<{id: string; name: string; left: number; top: number; width: number; height: number}[]>([]);
@@ -247,7 +247,10 @@ function FabricPage({page, width, height, scrollAreaRef, onActivate, saved}: Pag
     c.setDimensions({ width, height }, { cssOnly: true });
     c.setViewportTransform([dpr, 0, 0, dpr, 0, 0]);
     c.requestRenderAll();
-  }, [width, height]);
+    // An export may be waiting on this page: it registered before the frame
+    // arrived, and this effect is what makes it the right size.
+    canvasFrameChanged();
+  }, [width, height, canvasFrameChanged]);
 
   return (
     <div style={{ width, height, position: "relative" }}>

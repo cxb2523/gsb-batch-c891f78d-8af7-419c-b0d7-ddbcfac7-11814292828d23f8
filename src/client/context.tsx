@@ -36,6 +36,10 @@ export interface EditorContextValue {
   // Canvas (multi-canvas)
   registerCanvas: (pageId: string, canvas: fabric.Canvas) => () => void;
   unregisterCanvas: (pageId: string) => void;
+  /** Notified when a page canvas registers, unregisters or applies a new frame. */
+  subscribeCanvases: (listener: () => void) => () => void;
+  /** Tell waiting exports that a page canvas has applied its frame. */
+  canvasFrameChanged: () => void;
   setActiveCanvas: (pageId: string) => void;
   activeCanvasId: string | null;
   canvas: fabric.Canvas | null;
@@ -66,8 +70,8 @@ export interface EditorContextValue {
   zoomToFit: () => void;
   zoomIn: () => void;
   zoomOut: () => void;
-  exportPNG: (designName: string) => void;
-  exportAllPNG: (pageIds: string[], designName: string) => void;
+  exportPNG: (designName: string) => Promise<void>;
+  exportAllPNG: (pageIds: string[], designName: string) => Promise<void>;
   exportPDF: (pageIds: string[], designName: string) => Promise<void>;
   exporting: boolean;
   getCanvasJSON: () => string;
