@@ -2,6 +2,7 @@ import {createHuman, nearestSurface} from './scene/human-model.js';
 import {associations, createEffects} from './scene/effects.js';
 import {channels, catalog} from './data/catalog.js';
 import {initialPoints, extraPoints} from './data/points.js';
+import {createShichenController} from './data/shichen.js';
 import * as T from 'three';
 import {OrbitControls} from './vendor/OrbitControls.js';
 
@@ -100,6 +101,10 @@ let scene, camera, renderer, controls, humanMesh, wireMesh, compassMesh, haloRin
 let markers = [], meridianSegments = [], activeQiParticles = [], body = [], auto = false;
 let reticleGroup, innerReticle, outerReticle, needleGroup;
 let flyAnim = null;
+// 罗盘当前高亮的扇区索引与刷新定时器，保证同一时辰内不重复重建纹理。
+let compassHighlightIdx = -1;
+let shichenTimer = null;
+let shichenWatchdog = null;
 
 // Shader uniforms for custom sculptural human rendering
 const skinUniforms = {
@@ -114,33 +119,65 @@ const skinUniforms = {
   uXrayFade: {value: 0.0}
 };
 
-// 计算当前时辰当令经脉
-function getCurrentShichenMeridian() {
-  const h = new Date().getHours();
-  const order = [
-    ['足少阳胆经', '子时'],
-    ['足厥阴肝经', '丑时'],
-    ['手太阴肺经', '寅时'],
-    ['手阳明大肠经', '卯时'],
-    ['足阳明胃经', '辰时'],
-    ['足太阴脾经', '巳时'],
-    ['手少阴心经', '午时'],
-    ['手太阳小肠经', '未时'],
-    ['足太阳膀胱经', '申时'],
-    ['足少阴肾经', '酉时'],
-    ['手厥阴心包经', '戌时'],
-    ['手少阳三焦经', '亥时']
-  ];
-  const idx = Math.floor(((h + 1) % 24) / 2);
-  return {meridian: order[idx][0], shichen: order[idx][1], branchIdx: idx};
+// 当令时辰状态：单一、可刷新的来源。胶囊文本、罗盘高亮与点击跳转全部派生自同一份快照。
+const shichenController = createShichenController({initialFilter: channelFilter});
+let shichenListenersBound = false;
+
+// 把一次快照落为界面状态：胶囊文本 + 罗盘高亮扇区。
+// 同一扇区索引直接跳过，避免反复刷新累积纹理。
+function commitShichen(snapshot) {
+  const textEl = $('#shichenText');
+  if (textEl) textEl.textContent = snapshot.text;
+  if (scene) syncCompassPedestal(snapshot.compassBranchIdx);
 }
 
-const activeShichen = getCurrentShichenMeridian();
-if ($('#shichenText')) {
-  $('#shichenText').textContent = `${activeShichen.shichen}当令 · ${activeShichen.meridian}`;
+// 读取时间源并同步界面。同一时辰内返回最新快照且不产生任何变更。
+function refreshShichen() {
+  const {changed, snapshot} = shichenController.refresh();
+  if (!changed) return snapshot;
+  channelFilter = shichenController.filter;
+  commitShichen(snapshot);
+  list();
+  return snapshot;
+}
+
+function scheduleShichenTick() {
+  if (shichenTimer !== null) clearTimeout(shichenTimer);
+  const delay = Math.max(1000, shichenController.clock.nextBoundaryDelay());
+  shichenTimer = setTimeout(() => {
+    refreshShichen();
+    scheduleShichenTick();
+  }, delay);
+}
+
+function startShichenWatch() {
+  scheduleShichenTick();
+  // 兜底轮询：极端情况下 setTimeout 被浏览器冻结，仍能在短周期内纠正。
+  if (shichenWatchdog === null) shichenWatchdog = setInterval(() => refreshShichen(), 30000);
+  // 监听只绑定一次，避免重复调用累积重复监听。
+  if (shichenListenersBound) return;
+  shichenListenersBound = true;
+  // 页面长时间挂起后恢复时，定时器可能被节流或错过多个边界，需补算一次。
+  const onResume = () => {
+    if (document.hidden) return;
+    refreshShichen();
+    scheduleShichenTick();
+  };
+  document.addEventListener('visibilitychange', onResume);
+  window.addEventListener('focus', onResume);
+  window.addEventListener('pageshow', onResume);
+}
+
+if ($('#shichenBtn')) {
+  commitShichen(shichenController.snapshot);
   $('#shichenBtn').onclick = () => {
-    setChannelFilter(activeShichen.meridian);
-    const first = data.find(p => p.meridian === activeShichen.meridian && p.modeled);
+    // 点击时先刷新至最新时辰，保证筛选与 3D 选中都来自最新当令快照。
+    const {snapshot, filter} = shichenController.click();
+    channelFilter = filter;
+    commitShichen(snapshot);
+    setChannelFilter(filter, false);
+    const first = data.find(p => p.meridian === snapshot.meridian && p.modeled) ||
+      data.find(p => p.meridian === snapshot.meridian);
     if (first) select(first.id, true);
   };
 }
@@ -182,8 +219,11 @@ function syncMeridianPills() {
   }
 }
 
-function setChannelFilter(val) {
+function setChannelFilter(val, manual = true) {
   channelFilter = val;
+  // 手动切换经脉筛选后，时辰刷新不得覆盖用户选择；
+  // 由当令胶囊发起的跳转不算手动选择，后续仍跟随当令经脉。
+  if (manual) shichenController.applyManualFilter(val);
   syncMeridianPills();
   list();
 }
@@ -378,6 +418,8 @@ $('#clear').onclick = () => {
   region = '全部';
   query = '';
   channelFilter = '全部';
+  // 重置为用户显式选择的「全部」，后续时辰刷新不再改动筛选。
+  shichenController.applyManualFilter('全部');
   $('#search').value = '';
   $('#regions').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.textContent === '全部'));
   list();
@@ -648,6 +690,53 @@ function createCompassPedestalTexture(activeBranchIdx) {
   return tex;
 }
 
+// 重建罗盘高亮扇区：替换纹理与几何，并显式释放旧纹理、旧几何与旧材质，避免显存累积。
+function applyCompassHighlight(activeBranchIdx) {
+  if (!scene) return null;
+  const tex = createCompassPedestalTexture(activeBranchIdx);
+  if (!tex) return null;
+  if (compassMesh) {
+    const oldMesh = compassMesh;
+    const oldMap = oldMesh.material?.map;
+    compassMesh = new T.Mesh(new T.PlaneGeometry(4.8, 4.8), new T.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      depthWrite: false,
+      blending: T.AdditiveBlending
+    }));
+    compassMesh.rotation.x = -Math.PI / 2;
+    compassMesh.position.y = 0.12;
+    compassMesh.rotation.z = oldMesh.rotation.z;
+    scene.remove(oldMesh);
+    if (oldMap) oldMap.dispose();
+    oldMesh.material?.dispose();
+    oldMesh.geometry?.dispose();
+    scene.add(compassMesh);
+  } else {
+    compassMesh = new T.Mesh(
+      new T.PlaneGeometry(4.8, 4.8),
+      new T.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        blending: T.AdditiveBlending
+      })
+    );
+    compassMesh.rotation.x = -Math.PI / 2;
+    compassMesh.position.y = 0.12;
+    scene.add(compassMesh);
+  }
+  return compassMesh;
+}
+
+// 首次建立或重建罗盘，并记录当前高亮索引；同一索引不重复生成纹理。
+function syncCompassPedestal(activeBranchIdx) {
+  if (compassMesh && compassHighlightIdx === activeBranchIdx) return compassMesh;
+  const mesh = applyCompassHighlight(activeBranchIdx);
+  if (mesh) compassHighlightIdx = activeBranchIdx;
+  return mesh;
+}
+
 // 注入自定义 GLSL 菲涅尔边缘光、呼吸流韵、等高线与铜人包浆着色
 function attachSculpturalShader(mat) {
   mat.onBeforeCompile = shader => {
@@ -897,21 +986,7 @@ try {
   }
 
   // 太极子午流注罗盘坛
-  const compassTex = createCompassPedestalTexture(activeShichen.branchIdx);
-  if (compassTex) {
-    compassMesh = new T.Mesh(
-      new T.PlaneGeometry(4.8, 4.8),
-      new T.MeshBasicMaterial({
-        map: compassTex,
-        transparent: true,
-        depthWrite: false,
-        blending: T.AdditiveBlending
-      })
-    );
-    compassMesh.rotation.x = -Math.PI / 2;
-    compassMesh.position.y = 0.12;
-    scene.add(compassMesh);
-  }
+  syncCompassPedestal(shichenController.snapshot.compassBranchIdx);
 
   const ring = new T.Mesh(
     new T.TorusGeometry(1.48, 0.008, 10, 128),
@@ -1197,7 +1272,10 @@ try {
   }).observe($('#canvas'));
 
   effectLayer = createEffects(scene, $('#effectLabels'));
+  // 场景就绪后按当前当令时辰落一次筛选与选中，再启动跨时辰刷新。
+  refreshShichen();
   select(selected);
+  startShichenWatch();
 
   const screen = new T.Vector3(), world = new T.Vector3(), zAxis = new T.Vector3(0, 0, 1);
   const bodyCenterProj = new T.Vector3(), bodyEdgeProj = new T.Vector3();

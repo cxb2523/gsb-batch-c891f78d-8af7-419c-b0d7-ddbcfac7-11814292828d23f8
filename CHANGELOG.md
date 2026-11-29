@@ -2,6 +2,16 @@
 
 All notable changes to **GuanXue (观穴) 3D Oriental Acupoint Atlas** are documented in this file.
 
+## [Unreleased]
+
+### Ziwu Liuzhu (子午流注) live refresh
+- Extracted the 12-shichen → meridian mapping into `src/data/shichen.js` with an injectable time source (`resolveShichen`, `createShichenClock`, `createShichenController`).
+- The header capsule text, compass pedestal highlight sector, and capsule-click filter/3D selection now all derive from one refreshed snapshot instead of reading the clock independently at load time.
+- Added boundary-aligned refresh (next odd hour of 01:00–23:00) plus visibility/focus/pageshow re-sync and a 30s watchdog so time-boundary crossings and long-suspended tabs catch up; listeners are bound once and same-shichen ticks are no-ops.
+- Manual meridian filter switches are preserved across time refreshes; the capsule still always jumps to the latest shichen's meridian.
+- Compass texture rebuilds replace the mesh and dispose the previous texture, material, and geometry to avoid GPU memory accumulation.
+- Added offline `tests/shichen.test.mjs` covering 23:00 / 01:00 boundaries, snapshot consistency, manual-filter preservation, and long-suspend catch-up.
+
 ## [2.0.0] - 2026-11-13
 
 ### Architecture & Engineering Standards
