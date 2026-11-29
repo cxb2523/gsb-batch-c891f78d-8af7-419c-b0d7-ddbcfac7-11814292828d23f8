@@ -134,33 +134,48 @@ export default function useManifest({
 		};
 	}, [referer]);
 
-	const getManifest = async () => {
-		try {
-			setLoading(true);
-			setManifest(null);
-
-			const response = await fetch(
-				`https://${METRIC_HOST}/${videoId}.json?drmauthtoken=${drmAuthToken}`,
-				{
-					headers: headers,
-				},
-			);
-			const json = await response.json();
-			const manifest: ManifestTypes = transformManifest(json);
-
-			setManifest(manifest);
-			onManifestLoad && onManifestLoad(publicManifest(manifest));
-		} catch (error) {
-			onManifestError && onManifestError(error);
-		} finally {
-			setLoading(false);
-		}
-	};
-
 	useEffect(() => {
+		// Every videoId / referer / drmAuthToken change is a new request.
+		// The cleanup flag invalidates the previous request: its late response
+		// or error must neither touch state nor fire the load/error callbacks,
+		// and after unmount no setState may happen at all.
+		let cancelled = false;
+
+		setLoading(true);
 		setManifest(null);
 		onManifestLoadStart && onManifestLoadStart();
+
+		const getManifest = async () => {
+			try {
+				const response = await fetch(
+					`https://${METRIC_HOST}/${videoId}.json?drmauthtoken=${drmAuthToken}`,
+					{
+						headers: headers,
+					},
+				);
+				const json = await response.json();
+				if (cancelled) {
+					return;
+				}
+				const manifest: ManifestTypes = transformManifest(json);
+
+				setManifest(manifest);
+				setLoading(false);
+				onManifestLoad && onManifestLoad(publicManifest(manifest));
+			} catch (error) {
+				if (cancelled) {
+					return;
+				}
+				setLoading(false);
+				onManifestError && onManifestError(error);
+			}
+		};
+
 		getManifest();
+
+		return () => {
+			cancelled = true;
+		};
 	}, [videoId, headers, drmAuthToken]);
 
 	return {

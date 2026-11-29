@@ -14,6 +14,7 @@ export interface EventLogFlushOptions
 	extends Pick<Batch, 'session' | 'media'>,
 		Pick<TechSpecs, 'timestamp'> {
 	readonly url: string;
+	readonly entries: EventLogEntry[];
 }
 
 export class MetricQueue {
@@ -23,14 +24,26 @@ export class MetricQueue {
 		this.queue.add(event);
 	};
 
-	flush = ({url, session, media, timestamp}: EventLogFlushOptions) => {
-		if (this.queue.size === 0) return;
+	/**
+	 * Synchronously drains the queue. Must be called before any async work
+	 * (session/client-id resolution, network), so events that arrive while a
+	 * batch is being prepared stay in the queue and are never attached to a
+	 * batch of a stale session/media.
+	 */
+	take = (): EventLogEntry[] => {
+		const entries = Array.from(this.queue);
+		this.queue.clear();
+		return entries;
+	};
+
+	flush = ({url, session, media, timestamp, entries}: EventLogFlushOptions) => {
+		if (entries.length === 0) return;
 
 		const performance: Batch['performance'] = [];
 		const events: Batch['events'] = [];
 		const errors: Batch['errors'] = [];
 
-		this.queue.forEach(entry => {
+		entries.forEach(entry => {
 			if (entry.type === 'playback') {
 				events.push(entry.data);
 			} else if (entry.type === 'error') {
@@ -50,7 +63,5 @@ export class MetricQueue {
 		const batchData = Batch.toBinary(batchMessage);
 
 		fetch(url, {body: batchData, method: 'POST', keepalive: true}).catch(() => {});
-
-		this.queue.clear();
 	};
 }

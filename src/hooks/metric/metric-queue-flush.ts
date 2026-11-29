@@ -42,6 +42,10 @@ export class MetricQueueFlush {
 
 	setMedia = async (media?: MetricMediaTypes) => {
 		if (this.media?.videoId !== media?.videoId) {
+			// Switching videos: flush the old queue with the old session/media
+			// first, then start a new watching session, and only then bind the
+			// new media. Events arriving while the flush is in flight stay in
+			// the queue and belong to the new session.
 			await this.flash();
 			this.watchingId = uuid.v4().toString();
 		}
@@ -67,14 +71,6 @@ export class MetricQueueFlush {
 		};
 	};
 
-	getSession = async (): Promise<EventLogFlushOptions['session']> => {
-		return {
-			iD: await this.getClientId(),
-			viewID: this.watchingId,
-			externalID: this.externalId ?? '',
-		};
-	};
-
 	getMedia = (): EventLogFlushOptions['media'] => {
 		return {
 			type: this.media?.type || '',
@@ -86,24 +82,47 @@ export class MetricQueueFlush {
 	};
 
 	start = () => {
+		if (this.timerInterval) {
+			return;
+		}
 		this.timerInterval = setInterval(() => {
-			this.flash();
+			void this.flash();
 		}, METRIC_OPTIONS.interval);
 	};
 
 	stop = () => {
-		this.flash();
-		clearInterval(this.timerInterval);
+		if (this.timerInterval) {
+			clearInterval(this.timerInterval);
+			this.timerInterval = 0;
+		}
+		// Final flush: pending events must still be delivered on stop/unmount.
+		void this.flash();
 	};
 
 	flash = async () => {
-		const session = await this.getSession();
+		// Drain the queue and capture the session/media synchronously, before
+		// awaiting the client id. Anything enqueued after this point belongs to
+		// the next batch and must not be carried away by this (possibly stale)
+		// session.
+		const entries = this.queue.take();
+		if (entries.length === 0) return;
+
+		const media = this.getMedia();
+		const watchingId = this.watchingId;
+		const externalId = this.externalId ?? '';
+
+		const session: EventLogFlushOptions['session'] = {
+			iD: await this.getClientId(),
+			viewID: watchingId,
+			externalID: externalId,
+		};
 
 		this.queue.flush({
 			url: METRIC_OPTIONS.url,
 			timestamp: this.getTimestamp(),
 			session: session,
-			media: this.getMedia(),
+			media: media,
+			entries: entries,
 		});
 	};
 }

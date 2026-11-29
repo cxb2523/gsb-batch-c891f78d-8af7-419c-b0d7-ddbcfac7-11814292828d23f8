@@ -78,3 +78,16 @@ Add below in .tsconfig.json --> compilerOptions
     }
  }
 ```
+
+## Development
+
+### Running the tests
+
+The hook/metric lifecycle (switching `videoId`, stale manifest responses,
+watching-session flushes, unmount) is covered by vitest tests that run in
+plain Node — the react-native-only modules are stubbed under `test/stubs`.
+
+```
+npm install
+npm test
+```

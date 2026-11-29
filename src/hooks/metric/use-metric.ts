@@ -47,6 +47,14 @@ export default function useMetric({
 	}, [media?.videoId]);
 
 	useEffect(() => {
+		// On unmount: stop the playback timer; the queueFlush cleanup above
+		// stops the flush interval and performs the final flush.
+		return () => {
+			metric.stopPlaybackTimer();
+		};
+	}, [metric]);
+
+	useEffect(() => {
 		queueFlush && queueFlush.setMedia(media);
 	}, [media?.videoId]);
 
