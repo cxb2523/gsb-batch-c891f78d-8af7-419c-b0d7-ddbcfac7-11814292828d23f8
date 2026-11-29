@@ -10,14 +10,105 @@ import { sampleSpline } from './splines.js';
 import { hatchPath, hatchBox, hatchFamilies, forEachPatternPiece } from './hatch.js';
 import { ensureSplineGeometry } from './extra-entities.js';
 
-const imageCache = new Map();
-function loadImage(src, onReady) {
-    if (imageCache.has(src)) return imageCache.get(src);
-    const img = new Image();
-    img.onload = () => onReady?.();
-    img.src = src;
-    imageCache.set(src, img);
-    return img;
+// Coleta todo endereço de imagem referenciado pelo documento, inclusive em
+// definições de bloco e inserts aninhados. O cache de imagens segue esse conjunto:
+// quando um endereço deixa de ser referenciado, a entrada correspondente é liberada.
+export function collectImageSources(doc, out = new Set()) {
+    if (!doc || typeof doc !== 'object') return out;
+    const visit = (value, depth = 0, seen = new Set()) => {
+        if (!value || typeof value !== 'object' || depth > 64 || seen.has(value)) return;
+        seen.add(value);
+        if (value.type === 'image' && typeof value.src === 'string' && value.src) out.add(value.src);
+        for (const key of Object.keys(value)) {
+            const child = value[key];
+            if (Array.isArray(child)) child.forEach((item) => visit(item, depth + 1, seen));
+            else if (child && typeof child === 'object') visit(child, depth + 1, seen);
+        }
+    };
+    visit(doc.entities ?? []);
+    visit(doc.blocks ?? []);
+    return out;
+}
+
+// Cache de imagens raster com ciclo de vida explícito, vinculado ao Renderer.
+// - Um mesmo endereço vira um único Image, mesmo que várias entidades o referenciem.
+// - onload dispara exatamente um redraw por entrada (funciona mesmo se a carga
+//   terminar depois do primeiro quadro, quando a imagem foi desenhada como caixa).
+// - sync() remove entradas sem qualquer referência no documento atual, liberando
+//   o bitmap (img.src = '') para o cache não crescer indefinidamente em sessões longas.
+export class ImageStore {
+    constructor(createImage = () => new Image()) {
+        this.createImage = createImage;
+        this.entries = new Map(); // src -> { img, loaded, onReady, notified }
+        this.syncedDoc = null;
+    }
+
+    // Garante um único Image por endereço. onReady é chamado uma única vez,
+    // no carregamento — inclusive para cargas que terminam após o primeiro draw.
+    acquire(src, onReady) {
+        let entry = this.entries.get(src);
+        if (!entry) {
+            const img = this.createImage(src);
+            // O callback entra na entrada antes do src: mesmo Image que dispare
+            // onload de forma síncrona (mocks de teste) ainda acha o handler registrado.
+            entry = { img, loaded: false, notified: false, onReady: typeof onReady === 'function' ? onReady : null };
+            img.onload = () => {
+                entry.loaded = true;
+                if (!entry.notified) {
+                    entry.notified = true;
+                    entry.onReady?.();
+                }
+            };
+            // Bitmap corrompido/inalcançável não fica preso no cache: remove a entrada
+            // para que um novo desenho (ou o src correto após desfazer) possa tentar de novo.
+            img.onerror = () => {
+                if (this.entries.get(src) === entry) this.entries.delete(src);
+            };
+            img.src = src;
+            this.entries.set(src, entry);
+        } else if (typeof onReady === 'function') {
+            // Toda entidade viva interessada nesse endereço passa por aqui; o último
+            // callback registrado já cobre o redraw do quadro (todas compartilham o Image).
+            entry.onReady = onReady;
+        }
+        return entry.img;
+    }
+
+    has(src) {
+        return this.entries.has(src);
+    }
+
+    // Reconcilia o cache com o documento: preserva endereços referenciados,
+    // libera os demais. Só reage a trocas de documento (cada commit é imutável),
+    // então pan/zoom não causam nem reload nem liberação indevida.
+    sync(doc) {
+        if (doc === this.syncedDoc) return;
+        this.syncedDoc = doc;
+        const referenced = collectImageSources(doc);
+        for (const [src, entry] of this.entries) {
+            if (referenced.has(src)) continue;
+            // Desconecta os handlers antes de soltar o bitmap: uma carga em voo
+            // que termine após a remoção não deve pedir redraw de uma entrada morta.
+            entry.img.onload = null;
+            entry.img.onerror = null;
+            entry.img.src = '';
+            this.entries.delete(src);
+        }
+    }
+
+    clear() {
+        for (const [, entry] of this.entries) {
+            entry.img.onload = null;
+            entry.img.onerror = null;
+            entry.img.src = '';
+        }
+        this.entries.clear();
+        this.syncedDoc = null;
+    }
+
+    get size() {
+        return this.entries.size;
+    }
 }
 import { entityCurves, polylineCurves, entityBox, boxesIntersect, polar, curveEndpoints, curveMidpoint, curveQuadrants, pointInBox } from './geometry.js';
 import { getEntityGrips, gripsVisible } from './grips.js';
@@ -137,13 +228,15 @@ function textAnchorX(entity, scale) {
 }
 
 export class Renderer {
-    constructor(canvas, viewport, { webglCanvas = null } = {}) {
+    constructor(canvas, viewport, { webglCanvas = null, createImage = null } = {}) {
         this.canvas = canvas;
         this.ctx = canvas.getContext('2d');
         this.viewport = viewport;
         this.dpr = 1;
         this.theme = THEMES.dark;
         this.webglSurface = new WebGL2CadSurface(webglCanvas);
+        // Injeção de fábrica facilita testes em Node; no app usa o Image do DOM.
+        this.imageStore = new ImageStore(createImage ?? undefined);
     }
 
     attachWebGLSurface(webglCanvas) {
@@ -153,6 +246,11 @@ export class Renderer {
 
     setTheme(name) {
         this.theme = THEMES[name] ?? THEMES.dark;
+    }
+
+    // Libera todo o cache de raster (por exemplo, ao fechar uma aba/descartar o editor).
+    releaseImageCache() {
+        this.imageStore.clear();
     }
 
     // Ajusta cores de entidade ao fundo (ACI 7 é "cor do primeiro plano" nos CADs).
@@ -175,6 +273,9 @@ export class Renderer {
         const { ctx, viewport } = this;
         this.currentDimStyle = state.dimStyle;
         this.currentDoc=state.doc;
+        // Reconcilia o cache de raster com o documento do quadro: endereços sem
+        // nenhuma entidade referenciando são liberados; pan/zoom não recarregam nada.
+        this.imageStore.sync(state.doc);
         ctx.save();
         ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
         ctx.fillStyle = this.theme.background;
@@ -700,7 +801,7 @@ export class Renderer {
 
     drawImage(entity, style) {
         const { ctx, viewport } = this;
-        const img = loadImage(entity.src, () => { this.needsRedraw = true; this.onImageReady?.(); });
+        const img = this.imageStore.acquire(entity.src, () => { this.needsRedraw = true; this.onImageReady?.(); });
         const corners = imageCorners(entity);
         const p0 = viewport.worldToScreen(corners[3]); // canto superior esquerdo em tela
         const w = entity.width * viewport.scale;
