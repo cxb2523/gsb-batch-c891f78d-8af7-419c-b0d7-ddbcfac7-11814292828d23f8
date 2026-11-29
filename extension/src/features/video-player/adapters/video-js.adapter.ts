@@ -96,7 +96,7 @@ export class VideoJsAdapter implements ReviewPlayerPort {
   async load(source: string, clip: ClipData, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw createAbortError();
     const generation = this.lifecycle.nextGeneration();
-    const operationSignal = AbortSignal.any([signal, this.lifecycle.signal]);
+    const operationSignal = AbortSignal.any([signal, this.lifecycle.signal, this.lifecycle.operationSignal]);
     const player = this.instance.getPlayer();
     if (!player) throw new Error(getMessage("errVideoJsUnavailable"));
     this.range = normalizeReviewRange(clip.range);
@@ -109,10 +109,11 @@ export class VideoJsAdapter implements ReviewPlayerPort {
     try {
       const catalog = this.catalog();
       if (!catalog) throw new Error(getMessage('errVideoJsEarlyConfig'));
-      await waitForVideoJsMetadata(player, clip.range.start, source, operationSignal, catalog);
+      await waitForVideoJsMetadata(player, source, operationSignal, catalog);
       if (!this.lifecycle.isCurrent(generation)) throw createAbortError();
+      player.currentTime(this.range.start);
       const targetVideo = this.instance.videoElement();
-      if (targetVideo) await waitForVideoJsTargetData(targetVideo, clip.range.start, operationSignal, catalog);
+      if (targetVideo) await waitForVideoJsTargetData(targetVideo, this.range.start, operationSignal, catalog);
       if (!this.lifecycle.isCurrent(generation)) throw createAbortError();
       await Promise.resolve(player.play());
     } finally {
@@ -122,6 +123,10 @@ export class VideoJsAdapter implements ReviewPlayerPort {
 
   dispose(): void {
     this.lifecycle.dispose();
+    if (this.speedTimeoutId !== null) window.clearTimeout(this.speedTimeoutId);
+    this.speedTimeoutId = null;
+    this.speedOverlayElement?.remove();
+    this.speedOverlayElement = null;
     this.instance.dispose(this.onVolumeChange, this.onTimeUpdate);
   }
 

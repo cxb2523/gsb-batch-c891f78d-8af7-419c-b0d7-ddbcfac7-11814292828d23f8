@@ -9,13 +9,23 @@ export const createAbortError = (): DOMException => new DOMException(ABORT_ERROR
 export class PlayerLifecycle {
   private generation = 0;
   private readonly disposeController = new AbortController();
+  private operationController = new AbortController();
 
   get signal(): AbortSignal { return this.disposeController.signal; }
-  nextGeneration(): number { return ++this.generation; }
+  get operationSignal(): AbortSignal { return this.operationController.signal; }
+
+  nextGeneration(): number {
+    // Supersede the previous load: its pending waits reject with AbortError.
+    this.operationController.abort();
+    this.operationController = new AbortController();
+    return ++this.generation;
+  }
+
   isCurrent(generation: number): boolean { return generation === this.generation && !this.signal.aborted; }
 
   dispose(): void {
     this.generation += 1;
+    this.operationController.abort();
     this.disposeController.abort();
   }
 }
@@ -84,7 +94,6 @@ export const waitForPlyrTargetData = (
 
 export const waitForVideoJsMetadata = (
   player: VideoJsPlayer,
-  target: number,
   source: string,
   signal: AbortSignal,
   catalog: MessageCatalog,
@@ -95,7 +104,7 @@ export const waitForVideoJsMetadata = (
     player.off('error', fail);
     signal.removeEventListener('abort', abort);
   };
-  const complete = (): void => { cleanup(); player.currentTime(target); resolve(); };
+  const complete = (): void => { cleanup(); resolve(); };
   const fail = (): void => { cleanup(); reject(new Error(catalog.errValveVideoJsSourceLoadFailed)); };
   const abort = (): void => { cleanup(); reject(createAbortError()); };
   const timeoutId = window.setTimeout(() => { cleanup(); reject(new Error(catalog.errValveVideoJsMetadataTimeout)); }, LOAD_TIMEOUT_MS);

@@ -90,7 +90,7 @@ export class PlyrAdapter implements ReviewPlayerPort {
   async load(source: string, clip: ClipData, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw createAbortError();
     const generation = this.lifecycle.nextGeneration();
-    const operationSignal = AbortSignal.any([signal, this.lifecycle.signal]);
+    const operationSignal = AbortSignal.any([signal, this.lifecycle.signal, this.lifecycle.operationSignal]);
     this.clip = clip;
     const video = this.requireVideo();
     this.range = normalizeReviewRange(clip.range);
