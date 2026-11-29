@@ -10,5 +10,11 @@ export function FocusVideoContent() {
 
   const node = focusInfo ? getNode(focusInfo.nodeId) : null
 
-  return <VideoContent videoUrl={node?.data.videoUrl as string} variant="focus" />
+  return (
+    <VideoContent
+      videoUrl={node?.data.videoUrl as string}
+      variant="focus"
+      nodeId={focusInfo?.nodeId}
+    />
+  )
 }

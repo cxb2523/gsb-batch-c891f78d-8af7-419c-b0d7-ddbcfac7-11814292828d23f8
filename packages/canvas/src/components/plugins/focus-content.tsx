@@ -28,7 +28,9 @@ export function FocusContent() {
     case "image":
       return <FocusImageContent />
     case "video":
-      return <FocusVideoContent />
+      // Key by node so switching focus to another video tears down the old
+      // player (and releases its source) before the new one mounts.
+      return <FocusVideoContent key={focusInfo?.nodeId} />
     default:
       return <Placeholder>Unsupported node type</Placeholder>
   }

@@ -13,3 +13,12 @@ export function useFocusModeActions() {
 export function useFocusModeState() {
   return useFocusModeStore((s) => s.focusInfo)
 }
+
+/**
+ * True only for the node currently in the focus view. Nodes use this instead of
+ * `useFocusModeState` so a focus change re-renders just the two video nodes
+ * involved, not every node on the canvas.
+ */
+export function useIsNodeFocused(nodeId: string | null | undefined) {
+  return useFocusModeStore((s) => (nodeId ? s.focusInfo?.nodeId === nodeId : false))
+}

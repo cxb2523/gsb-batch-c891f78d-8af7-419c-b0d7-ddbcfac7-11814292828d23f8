@@ -5,7 +5,9 @@
     "moduleResolution": "Bundler",
     "paths": {
       "@workspace/canvas/*": ["./src/*"]
-    }
+    },
+    "allowImportingTsExtensions": true,
+    "types": ["node"]
   },
   "include": ["."],
   "exclude": ["node_modules", "dist"]

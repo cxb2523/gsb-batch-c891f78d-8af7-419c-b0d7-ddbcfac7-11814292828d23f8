@@ -20,7 +20,7 @@ function VideoNodeComponent({ id, data, selected, width, height }: NodeProps<Nod
       height={height}
       containerClassName="bg-black"
     >
-      <VideoContent videoUrl={data.videoUrl} />
+      <VideoContent videoUrl={data.videoUrl} nodeId={id} />
     </BaseNodeWrapper>
   )
 }
