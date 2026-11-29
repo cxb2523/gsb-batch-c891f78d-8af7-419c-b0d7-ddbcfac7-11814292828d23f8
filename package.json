@@ -1,0 +1,12 @@
+{
+  "name": "bhop-ascent",
+  "version": "1.0.0",
+  "description": "A browser bunny-hop movement game with a fixed 128Hz air-accelerate simulation.",
+  "private": true,
+  "scripts": {
+    "test": "node tests/physics.test.mjs && node tests/map.test.mjs",
+    "test:physics": "node tests/physics.test.mjs",
+    "test:map": "node tests/map.test.mjs"
+  },
+  "license": "MIT"
+}
