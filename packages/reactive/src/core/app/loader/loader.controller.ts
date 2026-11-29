@@ -25,7 +25,7 @@ export class LoaderController {
 		filter(
 			(event) =>
 				event.data?.token === LOADER_SERIALIZED_LOAD_TOKEN &&
-				!!event.data?.payload?.resource
+				(!!event.data?.payload?.resource || !!event.data?.payload?.error)
 		),
 		map((event) => {
 			const { payload } = event.data || {};
@@ -75,7 +75,8 @@ export class LoaderController {
 		map((payload) => ({
 			loadedCount: payload.loadedCount,
 			toLoadCount: payload.toLoadCount,
-			loadedResources: this._service.loadedResources
+			loadedResources: this._service.loadedResources,
+			loadErrors: this._service.loadErrors
 		})),
 		shareReplay({ bufferSize: 1, refCount: true })
 	);

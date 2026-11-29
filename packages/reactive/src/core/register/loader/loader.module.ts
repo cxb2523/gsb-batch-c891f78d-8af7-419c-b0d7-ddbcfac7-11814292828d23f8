@@ -1,5 +1,4 @@
 import { Subscription } from "rxjs";
-import { DRACOLoader } from "three/examples/jsm/Addons";
 import { inject, Lifecycle, scoped } from "tsyringe";
 
 import {
@@ -36,16 +35,21 @@ export class LoaderModule implements Module {
 	}
 
 	public load() {
-		this._service.launchLoad((source, resource) =>
+		this._service.launchLoad((source, resource, error) =>
 			this._controller.load$$.next({
 				source,
-				resource
+				resource,
+				error
 			})
 		);
 	}
 
 	public getLoadedResources() {
 		return this._service.loadedResources;
+	}
+
+	public getLoadErrors() {
+		return this._service.loadErrors;
 	}
 
 	public getLoaders() {
@@ -80,13 +84,7 @@ export class LoaderModule implements Module {
 
 	public dispose() {
 		this._subscriptions.forEach((sub) => sub.unsubscribe());
-		Object.keys(this._service.loaders).forEach((loaderKey) => {
-			const loader = this._service.loaders[loaderKey];
-
-			if (loader instanceof DRACOLoader) loader.dispose();
-
-			this._service.loaders[loaderKey] = undefined;
-		});
+		this._service.dispose();
 		this._controller.load$$.complete();
 	}
 }

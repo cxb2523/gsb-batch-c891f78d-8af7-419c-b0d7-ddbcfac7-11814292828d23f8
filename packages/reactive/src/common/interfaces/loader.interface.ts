@@ -56,6 +56,12 @@ export type LoaderResource =
 export interface LoadedResourcePayload {
 	source: LoaderSource;
 	resource?: LoaderResource;
+	/**
+	 * @description The error that occurred while loading the resource, if any.
+	 *
+	 * @important A failed resource still advances the loading progress.
+	 */
+	error?: unknown;
 	/** @description The number of loaded resources. */
 	loadedCount: number;
 	/** @description The number of resources to load. */

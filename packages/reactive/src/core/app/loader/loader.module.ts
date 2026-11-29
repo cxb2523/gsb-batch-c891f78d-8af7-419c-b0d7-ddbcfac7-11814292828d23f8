@@ -22,6 +22,10 @@ export class LoaderModule implements Module {
 		return this._service.loadedResources;
 	}
 
+	public getLoadErrors() {
+		return this._service.loadErrors;
+	}
+
 	public getLoadedCount() {
 		return this._service.loadedCount;
 	}

@@ -18,15 +18,13 @@ import { LoaderService } from "./loader.service";
 @scoped(Lifecycle.ContainerScoped)
 export class LoaderController {
 	public readonly load$$ = new Subject<
-		Pick<LoadedResourcePayload, "resource" | "source">
+		Pick<LoadedResourcePayload, "resource" | "source" | "error">
 	>();
 
 	public readonly load$: Observable<LoadedResourcePayload> = this.load$$.pipe(
 		map((payload) => ({
 			...payload,
-			loadedCount: payload.resource
-				? this._service.loadedCount + 1
-				: this._service.loadedCount,
+			loadedCount: this._service.loadedCount,
 			toLoadCount: this._service.toLoadCount
 		})),
 		share()
@@ -118,22 +116,41 @@ export class LoaderController {
 						textTracks: payload.resource.textTracks.length
 					};
 
+				const error = payload.error
+					? payload.error instanceof Error
+						? {
+								name: payload.error.name,
+								message: payload.error.message,
+								stack: payload.error.stack
+							}
+						: { message: String(payload.error) }
+					: undefined;
+
 				return {
 					...payload,
-					resource
+					resource,
+					error
 				};
 			}),
 			share()
 		);
 
 	public readonly loadCompleted$: Observable<
-		Pick<LoaderService, "loadedCount" | "loadedResources" | "toLoadCount">
+		Pick<
+			LoaderService,
+			"loadedCount" | "loadedResources" | "loadErrors" | "toLoadCount"
+		>
 	> = this.load$.pipe(
-		filter((payload) => payload.toLoadCount === payload.loadedCount),
+		filter(
+			(payload) =>
+				payload.toLoadCount > 0 &&
+				payload.toLoadCount === payload.loadedCount
+		),
 		map(() =>
 			copyProperties(this._service, [
 				"loadedCount",
 				"loadedResources",
+				"loadErrors",
 				"toLoadCount"
 			])
 		),
