@@ -2,7 +2,7 @@ import { AluExp, AluOp, DType, Kernel } from "../alu";
 import { Backend, Device, Executable, Slot, SlotError } from "../backend";
 import { Routine } from "../routine";
 import { tuneWebgpu } from "../tuner";
-import { DEBUG, findPow2, FpHash, prod, range, strip1 } from "../utils";
+import { DEBUG, findPow2, FpHash, prod, strip1 } from "../utils";
 import {
   calculateGrid,
   constToWgsl,
@@ -14,9 +14,11 @@ import {
 } from "./webgpu/codegen";
 import { mapAsyncRead } from "./webgpu/firefoxPoll";
 import { nullaryKernelSource } from "./webgpu/nullaryKernel";
+import { ShaderPipelineCache } from "./webgpu/pipelineCache";
 import { SyncReader } from "./webgpu/reader";
 import { createRoutineShader } from "./webgpu/routines";
 import { maybeAcquireTracingSlot, recordTrace } from "./webgpu/tracing";
+import { UniformResource, UniformResourcePool } from "./webgpu/uniformPool";
 
 interface ShaderDispatch extends ShaderInfo {
   pipeline: GPUComputePipeline; // Compiled pipeline for the shader.
@@ -32,6 +34,7 @@ export class WebGPUBackend implements Backend {
 
   readonly pipelines: ShaderPipelineCache;
   readonly syncReader: SyncReader;
+  readonly uniformPool: UniformResourcePool;
   readonly buffers: Map<
     Slot,
     {
@@ -57,6 +60,7 @@ export class WebGPUBackend implements Backend {
     }
     this.maxArgs = this.device.limits.maxStorageBuffersPerShaderStage - 1;
     this.pipelines = new ShaderPipelineCache(device);
+    this.uniformPool = new UniformResourcePool(device);
     this.syncReader = new SyncReader(device);
     this.buffers = new Map();
     this.nextSlot = 1;
@@ -212,7 +216,27 @@ export class WebGPUBackend implements Backend {
   ): void {
     const inputBuffers = inputs.map((slot) => this.#getBuffer(slot).buffer);
     const outputBuffers = outputs.map((slot) => this.#getBuffer(slot).buffer);
-    pipelineSubmit(this.device, exe, inputBuffers, outputBuffers);
+    pipelineSubmit(
+      this.device,
+      this.uniformPool,
+      exe,
+      inputBuffers,
+      outputBuffers,
+    );
+  }
+
+  /**
+   * Release all cached GPU resources: compiled pipelines, the generated shader
+   * cache, and pooled uniform buffers/bind groups.
+   *
+   * After this, the next `prepareKernel`/`prepareRoutine` (sync or async)
+   * recompiles shaders from source, and the next dispatch allocates fresh
+   * uniform resources.
+   */
+  clearCaches(): void {
+    this.pipelines.clear();
+    this.#cachedShaderMap.clear();
+    this.uniformPool.clear();
   }
 
   #getBuffer(slot: Slot): { buffer: GPUBuffer; size: number } {
@@ -531,6 +555,7 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
 
 function pipelineSubmit(
   device: GPUDevice,
+  uniformPool: UniformResourcePool,
   exe: Executable<ShaderDispatch[]>,
   inputs: GPUBuffer[],
   outputs: GPUBuffer[],
@@ -570,223 +595,52 @@ function pipelineSubmit(
       ],
     });
 
-    let uniformBindGroup: GPUBindGroup | null = null;
-    let uniformAlignment = 0;
+    let uniform: UniformResource | null = null;
     if (shader.hasUniform) {
-      // This shader requires uniforms, create a shared buffer with uniform
-      // values for each pass of the shader (use dynamic offsets).
+      // This shader requires uniforms. Create (or reuse from the pool) a shared
+      // buffer with one aligned slot of uniform values per pass, addressed with
+      // dynamic offsets. The resource is returned to the pool after submit.
       const uniforms = filteredPasses.map(({ uniform }) => uniform!);
-      const [uniformBuffer, alignment] = combineUniforms(device, uniforms);
-      uniformAlignment = alignment;
-      uniformBindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(1),
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuffer, size: alignment } },
-        ],
-      });
+      uniform = uniformPool.acquire(uniforms, pipeline.getBindGroupLayout(1));
     }
 
-    for (let i = 0; i < filteredPasses.length; i++) {
-      const { grid } = filteredPasses[i];
-      let timestampWrites: GPUComputePassTimestampWrites | undefined;
-      if (slot) {
-        const isFirst = i === 0;
-        const isLast = i === filteredPasses.length - 1;
-        if (isFirst || isLast) {
-          timestampWrites = {
-            querySet: slot.batch.querySet,
-            ...(isFirst ? { beginningOfPassWriteIndex: slot.beginIndex } : {}),
-            ...(isLast ? { endOfPassWriteIndex: slot.endIndex } : {}),
-          };
+    try {
+      for (let i = 0; i < filteredPasses.length; i++) {
+        const { grid } = filteredPasses[i];
+        let timestampWrites: GPUComputePassTimestampWrites | undefined;
+        if (slot) {
+          const isFirst = i === 0;
+          const isLast = i === filteredPasses.length - 1;
+          if (isFirst || isLast) {
+            timestampWrites = {
+              querySet: slot.batch.querySet,
+              ...(isFirst
+                ? { beginningOfPassWriteIndex: slot.beginIndex }
+                : {}),
+              ...(isLast ? { endOfPassWriteIndex: slot.endIndex } : {}),
+            };
+          }
         }
+        const passEncoder = commandEncoder.beginComputePass({
+          timestampWrites,
+        });
+        passEncoder.setPipeline(pipeline);
+        passEncoder.setBindGroup(0, bindGroup);
+        if (uniform)
+          passEncoder.setBindGroup(1, uniform.bindGroup, [
+            i * uniform.alignment,
+          ]);
+        passEncoder.dispatchWorkgroups(grid[0], grid[1]);
+        passEncoder.end();
       }
-      const passEncoder = commandEncoder.beginComputePass({ timestampWrites });
-      passEncoder.setPipeline(pipeline);
-      passEncoder.setBindGroup(0, bindGroup);
-      if (uniformBindGroup)
-        passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
-      passEncoder.dispatchWorkgroups(grid[0], grid[1]);
-      passEncoder.end();
-    }
 
-    if (slot) {
-      recordTrace(device, slot, source, filteredPasses.length, shader.code);
+      if (slot) {
+        recordTrace(device, slot, source, filteredPasses.length, shader.code);
+      }
+    } finally {
+      if (uniform) uniformPool.release(uniform);
     }
   }
 
   device.queue.submit([commandEncoder.finish()]);
-}
-
-function combineUniforms(
-  device: GPUDevice,
-  uniforms: Uint8Array<ArrayBuffer>[],
-): [GPUBuffer, number] {
-  for (const buf of uniforms) {
-    if (
-      !buf ||
-      buf.byteLength === 0 ||
-      buf.byteLength !== uniforms[0].byteLength
-    ) {
-      throw new Error("webgpu: Uniform mismatch between shader passes");
-    }
-  }
-  const minAlign = device.limits.minUniformBufferOffsetAlignment;
-  const alignment = Math.ceil(uniforms[0].byteLength / minAlign) * minAlign;
-  const buffer = device.createBuffer({
-    size: alignment * uniforms.length,
-    usage: GPUBufferUsage.UNIFORM,
-    mappedAtCreation: true,
-  });
-  const bufferMapped = new Uint8Array(buffer.getMappedRange());
-  for (let i = 0; i < uniforms.length; i++)
-    bufferMapped.set(uniforms[i], i * alignment);
-  buffer.unmap();
-  return [buffer, alignment];
-}
-
-/**
- * A cache for compiled GPU compute pipelines, keyed by the shader source.
- *
- * This supports both async compilation (recommended) and a synchronous variant.
- * If the pipeline is not in the cache, it will be compiled and added. For async
- * compilation, only one compilation will be in progress at a time for a given
- * shader source.
- */
-class ShaderPipelineCache {
-  cache: Map<string, GPUComputePipeline>;
-  inProgress: Map<string, Promise<GPUComputePipeline>>;
-
-  constructor(readonly device: GPUDevice) {
-    this.cache = new Map();
-    this.inProgress = new Map();
-  }
-
-  #getLayout(shader: ShaderInfo): GPUPipelineLayout {
-    if (
-      shader.numInputs + shader.numOutputs >
-      this.device.limits.maxStorageBuffersPerShaderStage
-    ) {
-      // This is a hard limit in WebGPU. All platforms have at least 8 storage
-      // buffers per shader stage, and >99% support 10. If you pass more than this
-      // many inputs then you risk running into this limit.
-      const actual = shader.numInputs + shader.numOutputs;
-      const max = this.device.limits.maxStorageBuffersPerShaderStage;
-      throw new Error(
-        `Too many buffers (${actual}) for WebGPU pipeline (max: ${max})`,
-      );
-    }
-    const bindGroupLayouts: GPUBindGroupLayout[] = [
-      this.device.createBindGroupLayout({
-        entries: range(shader.numInputs + shader.numOutputs).map((i) => ({
-          binding: i,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: {
-            type: i < shader.numInputs ? "read-only-storage" : "storage",
-          },
-        })),
-      }),
-    ];
-    if (shader.hasUniform) {
-      bindGroupLayouts.push(
-        this.device.createBindGroupLayout({
-          entries: [
-            {
-              binding: 0,
-              visibility: GPUShaderStage.COMPUTE,
-              buffer: { type: "uniform", hasDynamicOffset: true },
-            },
-          ],
-        }),
-      );
-    }
-    return this.device.createPipelineLayout({ bindGroupLayouts });
-  }
-
-  async prepare(shader: ShaderInfo): Promise<GPUComputePipeline> {
-    const existingPipeline = this.cache.get(shader.code);
-    if (existingPipeline) return existingPipeline;
-
-    const existingPromise = this.inProgress.get(shader.code);
-    if (existingPromise) return await existingPromise;
-
-    if (DEBUG >= 2) {
-      console.info("=========== WebGPU shader ===========\n" + shader.code);
-    }
-
-    const shaderModule = this.device.createShaderModule({ code: shader.code });
-    const promise = (async () => {
-      this.device.pushErrorScope("validation");
-      try {
-        const pipeline = await this.device.createComputePipelineAsync({
-          layout: this.#getLayout(shader),
-          compute: {
-            module: shaderModule,
-            entryPoint: "main",
-          },
-        });
-        await this.device.popErrorScope();
-        return pipeline;
-      } catch (_error: unknown) {
-        // This can race with other compilations, but it shouldn't happen in
-        // correct code. Any validation error here is a bug in `jax-js`.
-        const scope = await this.device.popErrorScope();
-        const emsg = await compileError(shaderModule, scope, shader.code);
-        throw new Error(emsg);
-      }
-    })();
-    this.inProgress.set(shader.code, promise);
-
-    // This could race against getSync(), but it's okay since shader pipeline
-    // creation is deterministic + idempotent.
-    const pipeline = await promise;
-    this.cache.set(shader.code, pipeline);
-    return pipeline;
-  }
-
-  prepareSync(shader: ShaderInfo): GPUComputePipeline {
-    const existingPipeline = this.cache.get(shader.code);
-    if (existingPipeline) return existingPipeline;
-
-    if (DEBUG >= 2) {
-      console.info("=========== WebGPU shader ===========\n" + shader.code);
-    }
-
-    const shaderModule = this.device.createShaderModule({ code: shader.code });
-    this.device.pushErrorScope("validation");
-    const pipeline = this.device.createComputePipeline({
-      layout: this.#getLayout(shader),
-      compute: {
-        module: shaderModule,
-        entryPoint: "main",
-      },
-    });
-    this.device.popErrorScope().then(async (scope) => {
-      // This happens asynchronously, so we can't throw here. But shader syntax
-      // validation errors should never occur in correct code. Any issues here
-      // reflect bugs in jax-js.
-      if (scope !== null) {
-        const emsg = await compileError(shaderModule, scope, shader.code);
-        console.error(emsg);
-      }
-    });
-    this.cache.set(shader.code, pipeline);
-    return pipeline;
-  }
-}
-
-/** Gather information about a compilation error and format it. */
-async function compileError(
-  shaderModule: GPUShaderModule,
-  scope: GPUError | null,
-  code: string,
-): Promise<string> {
-  let message = `Failed to compile shader: ${scope ? scope.message : "(no error scope)"}`;
-  const info = await shaderModule.getCompilationInfo();
-  for (const msg of info.messages) {
-    message += `\n  [${msg.type} at ${msg.lineNum}:${msg.linePos}] ${msg.message}`;
-  }
-  if (code) {
-    message += `\n\n${code}`;
-  }
-  return message;
 }
