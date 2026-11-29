@@ -47,7 +47,9 @@ export class GlyphAtlas {
     }
 
     public getGlyph(character: string, fontSize: number, fontFamily: string): Glyph {
-        const cached = this._glyphs.get(character);
+        const font = `${fontSize}px ${fontFamily}`;
+        const key = `${font}\u0000${character}`;
+        const cached = this._glyphs.get(key);
 
         if (cached)
             return cached;
@@ -81,7 +83,7 @@ export class GlyphAtlas {
         page.rowHeight = Math.max(page.rowHeight, height);
         this._canvas.width = width;
         this._canvas.height = height;
-        context.font = `${fontSize}px ${fontFamily}`;
+        context.font = font;
         context.textBaseline = 'top';
         context.fillStyle = '#ffffff';
         context.fillText(character, -left, -top);
@@ -89,7 +91,7 @@ export class GlyphAtlas {
         const gl = this._gl;
         gl.bindTexture(gl.TEXTURE_2D, page.texture);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, glyph.x, glyph.y, gl.RGBA, gl.UNSIGNED_BYTE, this._canvas);
-        this._glyphs.set(character, glyph);
+        this._glyphs.set(key, glyph);
         return glyph;
     }
 

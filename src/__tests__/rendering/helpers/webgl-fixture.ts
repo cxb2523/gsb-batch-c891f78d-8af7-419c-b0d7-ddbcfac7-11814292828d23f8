@@ -32,7 +32,7 @@ export const renderRegion: RenderRegion = {
     canvasHeight: 160,
 };
 
-function createWebGLContext(maxTextureSize: number) {
+export function createWebGLContext(maxTextureSize: number) {
     const uploads: Float32Array[] = [];
     const loseContext = vi.fn();
 
@@ -119,7 +119,7 @@ function createWebGLContext(maxTextureSize: number) {
     return { gl, uploads, loseContext };
 }
 
-function createGlyphContext() {
+export function createGlyphContext() {
     const glyphContext = {
         font: '',
         textBaseline: '',
@@ -137,7 +137,7 @@ function createGlyphContext() {
     return glyphContext;
 }
 
-function createColorContext() {
+export function createColorContext() {
     const colorValues: Record<string, number[]> = {
         white: [255, 255, 255, 255],
         '#00ff00': [0, 255, 0, 255],
