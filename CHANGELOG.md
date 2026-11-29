@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### Unreleased
+
+### Bug Fixes
+
+* manifest: switching `videoId`/`referer`/`drmAuthToken` now discards late responses and errors of older requests; they no longer overwrite the current manifest or fire `onManifestLoad`/`onManifestError`, and nothing is written after unmount
+* metrics: a video switch flushes the previous queue with its own media and `watchingId`, then starts a new session; events arriving during the flush stay with the new session
+* metrics: unmount stops the playback and flush timers and performs a final flush
+
 ### [1.3.3](https://github.com/kinescope/react-native-kinescope-video/compare/v1.3.2...v1.3.3) (2026-10-16)
 
 ### Bug Fixes

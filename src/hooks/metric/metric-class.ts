@@ -161,11 +161,34 @@ export class MetricClass {
 
 	stopPlaybackTimer = (): void => {
 		clearInterval(this.playbackTimerId);
+		this.playbackTimerId = 0;
+	};
+
+	/**
+	 * Stops all timers owned by the metric instance. Called when the player is
+	 * unmounted so that no timer keeps running after the component is gone.
+	 */
+	destroy = (): void => {
+		this.stopPlaybackTimer();
 	};
 
 	onLoadStart = () => {
 		this.loadStartTime = Date.now();
 		this.prevTime = 0;
+		this.isEnd = false;
+		this.secondsPlayedReset();
+	};
+
+	/**
+	 * Drops playback bookkeeping of the previous video when the player switches
+	 * to another manifest. The playback timer is stopped so that events for the
+	 * old video cannot be queued into the new watching session.
+	 */
+	onMediaChange = () => {
+		this.stopPlaybackTimer();
+		this.currentTime = 0;
+		this.prevTime = 0;
+		this.duration = 0;
 		this.isEnd = false;
 		this.secondsPlayedReset();
 	};

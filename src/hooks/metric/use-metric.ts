@@ -37,17 +37,27 @@ export default function useMetric({
 	);
 
 	useEffect(() => {
-		if (media?.videoId) {
-			queueFlush.start();
-		}
+		queueFlush.start();
 
 		return () => {
-			queueFlush.stop();
+			metric.destroy();
+			void queueFlush.destroy();
 		};
-	}, [media?.videoId]);
+		// Timer lifecycle is tied to the hook instance, not to individual videos.
+		// Switching videos is handled by setMedia, which flushes and rotates the
+		// watching session while the interval keeps running.
+	}, []);
 
 	useEffect(() => {
-		queueFlush && queueFlush.setMedia(media);
+		// Stop the playback bookkeeping of the previous video as soon as the
+		// bound media changes (including the transient "no manifest" state while
+		// the next video is loading). A new watching session is only started
+		// once the new manifest provides a videoId, so a switch produces exactly
+		// one flush + session rotation.
+		metric.onMediaChange();
+		if (media?.videoId) {
+			void queueFlush.setMedia(media);
+		}
 	}, [media?.videoId]);
 
 	useEffect(() => {

@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {Drm, DRMType, TextTrackType} from 'react-native-video';
 import {
 	ManifestEventsTypes,
@@ -127,41 +127,71 @@ export default function useManifest({
 	const [loading, setLoading] = useState(true);
 	const [manifest, setManifest] = useState<ManifestTypes | null>(null);
 
-	const headers = useMemo(() => {
-		return {
+	// Callbacks are read through refs so that an inline callback in the parent
+	// does not start a new request on every render. Only videoId/referer/
+	// drmAuthToken identify a request.
+	const callbacksRef = useRef({onManifestLoadStart, onManifestLoad, onManifestError});
+	callbacksRef.current = {onManifestLoadStart, onManifestLoad, onManifestError};
+
+	// Every (videoId, referer, drmAuthToken) combination is a distinct request.
+	// Only the response of the most recent request may touch state or callbacks;
+	// responses belonging to an older request are dropped. The counter is bumped
+	// on unmount as well, so late responses after unmount are ignored too.
+	const requestIdRef = useRef(0);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			requestIdRef.current += 1;
+		};
+	}, []);
+
+	useEffect(() => {
+		const requestId = ++requestIdRef.current;
+		const isCurrent = () => mountedRef.current && requestIdRef.current === requestId;
+
+		setLoading(true);
+		setManifest(null);
+		const {onManifestLoadStart, onManifestLoad, onManifestError} = callbacksRef.current;
+		onManifestLoadStart && onManifestLoadStart();
+
+		const headers = {
 			Referer: referer,
 			'x-drm-type': 'widevine',
 		};
-	}, [referer]);
 
-	const getManifest = async () => {
-		try {
-			setLoading(true);
-			setManifest(null);
+		const getManifest = async () => {
+			try {
+				const response = await fetch(
+					`https://${METRIC_HOST}/${videoId}.json?drmauthtoken=${drmAuthToken}`,
+					{
+						headers: headers,
+					},
+				);
+				const json = await response.json();
+				if (!isCurrent()) {
+					return;
+				}
+				const nextManifest: ManifestTypes = transformManifest(json);
 
-			const response = await fetch(
-				`https://${METRIC_HOST}/${videoId}.json?drmauthtoken=${drmAuthToken}`,
-				{
-					headers: headers,
-				},
-			);
-			const json = await response.json();
-			const manifest: ManifestTypes = transformManifest(json);
+				setManifest(nextManifest);
+				onManifestLoad && onManifestLoad(publicManifest(nextManifest));
+			} catch (error) {
+				if (!isCurrent()) {
+					return;
+				}
+				onManifestError && onManifestError(error);
+			} finally {
+				if (isCurrent()) {
+					setLoading(false);
+				}
+			}
+		};
 
-			setManifest(manifest);
-			onManifestLoad && onManifestLoad(publicManifest(manifest));
-		} catch (error) {
-			onManifestError && onManifestError(error);
-		} finally {
-			setLoading(false);
-		}
-	};
-
-	useEffect(() => {
-		setManifest(null);
-		onManifestLoadStart && onManifestLoadStart();
-		getManifest();
-	}, [videoId, headers, drmAuthToken]);
+		void getManifest();
+	}, [videoId, referer, drmAuthToken]);
 
 	return {
 		loading: loading,

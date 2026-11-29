@@ -23,14 +23,25 @@ export class MetricQueue {
 		this.queue.add(event);
 	};
 
-	flush = ({url, session, media, timestamp}: EventLogFlushOptions) => {
-		if (this.queue.size === 0) return;
+	/**
+	 * Synchronously detaches the queued events. Events added after this call
+	 * (for instance while a flush is awaiting the client id) stay in the queue
+	 * and belong to the next flush, not to the one being prepared.
+	 */
+	drain = (): EventLogEntry[] => {
+		const entries = Array.from(this.queue);
+		this.queue.clear();
+		return entries;
+	};
+
+	send = (entries: EventLogEntry[], {url, session, media, timestamp}: EventLogFlushOptions) => {
+		if (entries.length === 0) return;
 
 		const performance: Batch['performance'] = [];
 		const events: Batch['events'] = [];
 		const errors: Batch['errors'] = [];
 
-		this.queue.forEach(entry => {
+		entries.forEach(entry => {
 			if (entry.type === 'playback') {
 				events.push(entry.data);
 			} else if (entry.type === 'error') {
@@ -50,7 +61,9 @@ export class MetricQueue {
 		const batchData = Batch.toBinary(batchMessage);
 
 		fetch(url, {body: batchData, method: 'POST', keepalive: true}).catch(() => {});
+	};
 
-		this.queue.clear();
+	flush = ({url, session, media, timestamp}: EventLogFlushOptions) => {
+		this.send(this.drain(), {url, session, media, timestamp});
 	};
 }

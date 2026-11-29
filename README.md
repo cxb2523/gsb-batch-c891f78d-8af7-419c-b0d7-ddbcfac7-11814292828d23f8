@@ -78,3 +78,27 @@ Add below in .tsconfig.json --> compilerOptions
     }
  }
 ```
+
+## Development
+
+```sh
+npm install
+npm test          # runs the jest suites in __tests__
+npm run typecheck # type-checks sources and tests
+```
+
+The suites cover the video-switch flow end to end with real components and
+
+- `__tests__/use-manifest.test.tsx` — a stale manifest response/error never
+  overrides or reports for the newer `videoId`/`referer`/`drmAuthToken`
+  request, a failed load recovers on the next switch, and nothing is written
+  after unmount.
+- `__tests__/metric-session.test.tsx` — switching video flushes the previous
+  session with its own media, rotates `watchingId`, keeps events created during
+  the switch in the new session, and unmount performs the final flush and stops
+  the timers.
+
+Both suites control request ordering (via a deferred `fetch` mock), so the
+"old request arrives late" behaviour is deterministic and does not need a
+device or network.
+

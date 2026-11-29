@@ -19,6 +19,8 @@ type MetricQueueFlushTypes = {
 	externalId?: string;
 };
 
+type SessionSnapshot = Omit<NonNullable<EventLogFlushOptions['session']>, 'iD'>;
+
 export class MetricQueueFlush {
 	timerInterval: ReturnType<typeof setInterval> = 0;
 
@@ -29,6 +31,8 @@ export class MetricQueueFlush {
 	media: MetricMediaTypes | undefined;
 	externalId?: string;
 
+	private clientIdPromise: Promise<string> | undefined;
+
 	constructor({queue, media, externalId}: MetricQueueFlushTypes) {
 		this.media = media;
 		this.externalId = externalId;
@@ -36,16 +40,27 @@ export class MetricQueueFlush {
 	}
 
 	destroy = async () => {
-		this.stop();
-		await this.flash();
+		await this.stop().catch(() => {});
 	};
 
-	setMedia = async (media?: MetricMediaTypes) => {
-		if (this.media?.videoId !== media?.videoId) {
-			await this.flash();
-			this.watchingId = uuid.v4().toString();
+	/**
+	 * Binds the media of the manifest being played. Switching to another video
+	 * starts a new watching session: the queue accumulated for the previous
+	 * video is flushed with the previous watchingId/media, and only then a new
+	 * watchingId is generated and the new media is bound.
+	 */
+	setMedia = (media?: MetricMediaTypes): Promise<void> => {
+		if (this.media?.videoId === media?.videoId) {
+			this.media = media;
+			return Promise.resolve();
 		}
+
+		// Drain synchronously so events that arrive while the flush is being
+		// prepared stay in the queue and belong to the new session.
+		const flushing = this.flash().catch(() => {});
+		this.watchingId = uuid.v4().toString();
 		this.media = media;
+		return flushing;
 	};
 
 	setExternalId = (externalId?: string) => {
@@ -56,22 +71,26 @@ export class MetricQueueFlush {
 		if (this.clientId) {
 			return this.clientId;
 		}
-		this.clientId = await getClientId();
-		return this.clientId;
+		if (!this.clientIdPromise) {
+			this.clientIdPromise = getClientId()
+				.then(clientId => {
+					this.clientId = clientId;
+					return clientId;
+				})
+				.catch(error => {
+					// Allow a later flush to retry the lookup instead of keeping a
+					// permanently rejected promise.
+					this.clientIdPromise = undefined;
+					throw error;
+				});
+		}
+		return this.clientIdPromise;
 	};
 
 	getTimestamp = (): EventLogFlushOptions['timestamp'] => {
 		return {
 			client: getTimestamp(),
 			server: 0,
-		};
-	};
-
-	getSession = async (): Promise<EventLogFlushOptions['session']> => {
-		return {
-			iD: await this.getClientId(),
-			viewID: this.watchingId,
-			externalID: this.externalId ?? '',
 		};
 	};
 
@@ -86,24 +105,60 @@ export class MetricQueueFlush {
 	};
 
 	start = () => {
+		if (this.timerInterval) {
+			return;
+		}
 		this.timerInterval = setInterval(() => {
-			this.flash();
+			void this.flash();
 		}, METRIC_OPTIONS.interval);
 	};
 
-	stop = () => {
-		this.flash();
+	/**
+	 * Stops the timer and performs the final flush of whatever is still queued.
+	 */
+	stop = async () => {
 		clearInterval(this.timerInterval);
+		this.timerInterval = 0;
+		await this.flash().catch(() => {});
 	};
 
-	flash = async () => {
-		const session = await this.getSession();
+	/**
+	 * Detaches the current queue synchronously together with a snapshot of the
+	 * session/media it belongs to, so that both are frozen even though the
+	 * actual request is sent asynchronously.
+	 */
+	flash = (): Promise<void> => {
+		const entries = this.queue.drain();
+		if (entries.length === 0) {
+			return Promise.resolve();
+		}
 
-		this.queue.flush({
+		const session: SessionSnapshot = {
+			viewID: this.watchingId,
+			externalID: this.externalId ?? '',
+		};
+		const media = this.getMedia();
+		const timestamp = this.getTimestamp();
+
+		return this.send(entries, session, media, timestamp);
+	};
+
+	private send = async (
+		entries: Parameters<MetricQueue['send']>[0],
+		session: SessionSnapshot,
+		media: EventLogFlushOptions['media'],
+		timestamp: EventLogFlushOptions['timestamp'],
+	) => {
+		const iD = await this.getClientId();
+
+		this.queue.send(entries, {
 			url: METRIC_OPTIONS.url,
-			timestamp: this.getTimestamp(),
-			session: session,
-			media: this.getMedia(),
+			timestamp: timestamp,
+			session: {
+				iD,
+				...session,
+			},
+			media: media,
 		});
 	};
 }
