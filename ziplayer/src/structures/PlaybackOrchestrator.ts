@@ -17,6 +17,7 @@ import { PlaybackSeekController } from "../controller/PlaybackSeekController";
 import { PlaybackSkipController } from "../controller/PlaybackSkipController";
 import { PlaybackTrackEndController } from "../controller/PlaybackTrackEndController";
 import { PlaybackPlayController } from "../controller/PlaybackPlayController";
+import { PlaybackTransitionCoordinator } from "../controller/PlaybackTransitionCoordinator";
 import { abortable, createAbortError } from "../utils/errors";
 import { reportStreamError } from "../controller/reportStreamError";
 import type { DebugLogger } from "../types";
@@ -38,6 +39,7 @@ interface PlaybackOrchestratorState {
 	readonly play: PlaybackPlayController;
 	readonly trackEnd: PlaybackTrackEndController;
 	readonly skip: PlaybackSkipController;
+	readonly transitionCoordinator: PlaybackTransitionCoordinator;
 	readonly lifecycleAbort: AbortController;
 	readonly debug: DebugLogger;
 	readonly adapters?: PlaybackOrchestratorAttachOptions["adapters"];
@@ -145,6 +147,7 @@ export class PlaybackOrchestrator {
 			setQueueRelated: (pId, tracks) => this.setQueueRelated(pId, tracks),
 		};
 		const lifecycleAbort = new AbortController();
+		const transitionCoordinator = new PlaybackTransitionCoordinator();
 		const debug = options.debug ?? (() => undefined);
 		const adapters = options.adapters;
 		const prepare = new PlaybackPreparationController(playerId, {
@@ -162,6 +165,7 @@ export class PlaybackOrchestrator {
 			publishState: () => callbacks.publishState(playerId),
 			queueSnapshot: () => callbacks.queueSnapshot(playerId),
 			lifecycleSignal: lifecycleAbort.signal,
+			transitionCoordinator,
 		});
 		const start = new PlaybackStartController(playerId, {
 			bus: this.bus,
@@ -178,6 +182,8 @@ export class PlaybackOrchestrator {
 			stopPlayback: (signal) => callbacks.stopPlayback(playerId, signal),
 			publishState: () => callbacks.publishState(playerId),
 			setWaitingForQueue: (waiting) => trackEnd.setWaitingForQueue(waiting),
+			transitionCoordinator,
+			lifecycleSignal: lifecycleAbort.signal,
 		});
 		const play = new PlaybackPlayController(playerId, {
 			bus: this.bus,
@@ -193,6 +199,7 @@ export class PlaybackOrchestrator {
 			play,
 			trackEnd,
 			skip,
+			transitionCoordinator,
 			lifecycleAbort,
 			debug,
 			adapters,
@@ -245,6 +252,7 @@ export class PlaybackOrchestrator {
 		if (state.disposed) return;
 		state.disposed = true;
 		state.lifecycleAbort.abort();
+		state.transitionCoordinator.dispose();
 		state.detachTrackEnd();
 		state.detachQueueEnd();
 		state.detachQueueChanged();

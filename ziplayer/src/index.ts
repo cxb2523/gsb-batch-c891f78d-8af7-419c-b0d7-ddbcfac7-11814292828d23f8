@@ -72,6 +72,12 @@ export { PreloadController } from "./controller/PreloadController";
 export { SaveController } from "./controller/SaveController";
 export { TTSController } from "./controller/TTSController";
 export { PlaybackSkipController } from "./controller/PlaybackSkipController";
+export {
+	PlaybackTransitionCoordinator,
+	type PlaybackTransitionOwner,
+	type PlaybackTransitionPhase,
+	type PlaybackTransitionToken,
+} from "./controller/PlaybackTransitionCoordinator";
 export { BusLatencyTrace } from "./controller/BusLatencyTrace";
 export { PlayerEventBridge } from "./controller/PlayerEventBridge";
 export { PlayerEventDebug, DEBUG_PRIORITY } from "./controller/PlayerEventDebug";

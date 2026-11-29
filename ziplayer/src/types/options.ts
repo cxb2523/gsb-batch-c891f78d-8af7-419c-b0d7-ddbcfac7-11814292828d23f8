@@ -32,6 +32,16 @@ export interface PlaybackSkipControllerOptions {
 	stopPlayback: (signal: AbortSignal) => void | Promise<void>;
 	publishState: () => void;
 	setWaitingForQueue: (waiting: boolean) => void;
+	/**
+	 * Shared handover gate. When supplied, a skip waits for (or preempts) a natural-end
+	 * transition instead of racing it. Optional so standalone controller tests keep working.
+	 */
+	transitionCoordinator?: import("../controller/PlaybackTransitionCoordinator").PlaybackTransitionCoordinator;
+	/**
+	 * Player lifetime signal. When supplied, a skip that already committed keeps going past a
+	 * late user cancellation and is only interrupted by player teardown itself.
+	 */
+	lifecycleSignal?: AbortSignal;
 }
 export interface PlaybackTrackEndControllerOptions {
 	bus: Bus;
@@ -40,6 +50,8 @@ export interface PlaybackTrackEndControllerOptions {
 	publishState: () => void;
 	queueSnapshot: () => Track[];
 	lifecycleSignal: AbortSignal;
+	/** Shared handover gate; see {@link PlaybackSkipControllerOptions.transitionCoordinator}. */
+	transitionCoordinator?: import("../controller/PlaybackTransitionCoordinator").PlaybackTransitionCoordinator;
 }
 export interface PlaybackPlayControllerOptions {
 	bus: Bus;

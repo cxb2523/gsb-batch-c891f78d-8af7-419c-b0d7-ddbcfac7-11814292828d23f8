@@ -574,3 +574,90 @@ test("a manual skip that takes over during TRACK_END autoplay lookup does not st
 	await harness.orchestrator.dispose();
 	harness.queueController.dispose();
 });
+
+test("TRACK_END and SKIP never advance the queue concurrently", async () => {
+	const trackA = { id: "track-a", title: "Track A", duration: 180000 };
+	const trackB = { id: "track-b", title: "Track B", duration: 180000 };
+	let resolverCalls = 0;
+	let releaseBlockedLookup;
+	const harness = createOrchestrator({
+		autoPlay: true,
+		relatedResolver: async () => {
+			resolverCalls++;
+			// The natural end's autoplay lookup (call #2) is held until the skip has taken over.
+			if (resolverCalls === 2) await new Promise((resolve) => (releaseBlockedLookup = resolve));
+			return [trackB];
+		},
+	});
+	// Ordered trace of the handover as observed on the public event contract.
+	const trace = [];
+	let inFlightStarts = 0;
+	let maxInFlightStarts = 0;
+	harness.bus.registerRpc("controller.playback.play", async ({ session }) => {
+		inFlightStarts++;
+		maxInFlightStarts = Math.max(maxInFlightStarts, inFlightStarts);
+		harness.played.push(session.track.id);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		inFlightStarts--;
+	});
+
+	await play(harness, trackA);
+	const session = harness.orchestrator.getCurrentSession(harness.playerId);
+	harness.bus.event(harness.playerId, { type: "TRACK_END", session: session.snapshot() });
+	// Trace only what the handover itself publishes (the synthetic TRACK_END above is the input).
+	harness.bus.subscribe(harness.playerId, "TRACK_END", (event) => trace.push(`end:${event.session?.track?.id}`));
+	harness.bus.subscribe(harness.playerId, "TRACK_STARTED", (event) => trace.push(`start:${event.track?.id}`));
+	await waitFor(() => typeof releaseBlockedLookup === "function");
+	// The skip takes over while the natural end is still waiting for autoplay candidates.
+	const skipPromise = harness.bus.action(harness.playerId, { type: "SKIP" }, context());
+	await waitFor(() => harness.orchestrator.getCurrentSession(harness.playerId)?.track === trackB);
+	releaseBlockedLookup();
+	await skipPromise;
+	await new Promise((resolve) => setTimeout(resolve, 30));
+
+	assert.equal(maxInFlightStarts, 1, "two handovers started a track at once");
+	assert.equal(trace.filter((entry) => entry === "end:track-a").length, 1, "the old session must end exactly once");
+	assert.deepEqual(trace, ["end:track-a", "start:track-b"], "the handover must end track-a once and start track-b once");
+	assert.deepEqual(harness.played, ["track-a", "track-b"], harness.errors.join("; "));
+	await harness.orchestrator.dispose();
+	harness.queueController.dispose();
+});
+
+test("a cancelled skip that preempted TRACK_END preparation does not consume the queue", async () => {
+	const trackA = { id: "track-a", title: "Track A", duration: 180000 };
+	const trackB = { id: "track-b", title: "Track B", duration: 180000 };
+	const pendingLookups = [];
+	let blockLookups = false;
+	const harness = createOrchestrator({
+		autoPlay: true,
+		relatedResolver: async () => {
+			if (blockLookups) await new Promise((resolve) => pendingLookups.push(resolve));
+			return [trackB];
+		},
+	});
+
+	await play(harness, trackA);
+	blockLookups = true;
+	const session = harness.orchestrator.getCurrentSession(harness.playerId);
+	harness.bus.event(harness.playerId, { type: "TRACK_END", session: session.snapshot() });
+	await waitFor(() => pendingLookups.length === 1); // natural end is preparing autoplay candidates
+
+	// A skip arrives and preempts the preparing natural end, then is cancelled before commit.
+	const abortController = new AbortController();
+	const skipPromise = harness.bus.action(harness.playerId, { type: "SKIP" }, { ...context(), signal: abortController.signal });
+	await waitFor(() => pendingLookups.length === 2); // the skip is also preparing its candidate
+	abortController.abort();
+	// Let every pending candidate lookup finish; the skip must stand down, the natural end retakes over.
+	blockLookups = false;
+	for (let i = 0; i < 20; i++) {
+		pendingLookups.splice(0).forEach((release) => release());
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	await skipPromise;
+
+	await waitFor(() => harness.orchestrator.getCurrentSession(harness.playerId)?.track === trackB);
+	assert.deepEqual(harness.played, ["track-a", "track-b"], "the natural end must still hand over after the skip was cancelled");
+	assert.equal(harness.queueController.getTracks().length, 0, "a cancelled skip must not consume the queue");
+	await harness.orchestrator.dispose();
+	harness.queueController.dispose();
+});

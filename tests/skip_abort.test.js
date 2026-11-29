@@ -215,3 +215,124 @@ test("Queued skip aborted externally resolves false without mutating playback or
 	await harness.orchestrator.dispose();
 	harness.player.destroy();
 });
+
+test("Skip cancelled after prepare but before commit leaves the queue and session untouched", async () => {
+	const harness = createHarness();
+	const trackA = { id: "track-a", title: "Track A", duration: 180000 };
+	const trackB = { id: "track-b", title: "Track B", duration: 180000 };
+
+	await harness.bus.action(
+		harness.playerId,
+		{ type: "PLAY", track: trackA },
+		{
+			requestId: "req-1",
+			signal: new AbortController().signal,
+			priority: 10,
+		},
+	);
+	harness.queue.add(trackB);
+	const sessionBefore = harness.sessionController.current(harness.playerId);
+
+	// The abort fires during the abortable prepare phase, after the fade and before commit.
+	const abortController = new AbortController();
+	harness.bus.registerRpc("transition.fadeOutCurrent", async () => {
+		abortController.abort();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	});
+	harness.setTransitionSettings({ enabled: true, durationMs: 50 });
+
+	const result = await harness.player.skip({ signal: abortController.signal });
+	assert.equal(result, false, "a skip cancelled before commit must resolve false");
+	assert.equal(harness.sessionController.current(harness.playerId), sessionBefore, "the active session must be unchanged");
+	assert.equal(harness.orchestrator.getCurrentSession(harness.playerId)?.track?.id, "track-a");
+	assert.deepEqual(
+		harness.queue.getTracks().map((track) => track.id),
+		["track-b"],
+		"the queue must not have been advanced",
+	);
+
+	await harness.orchestrator.dispose();
+	harness.player.destroy();
+});
+
+test("A skip cancelled exactly when the queue advances either completes or leaves the queue intact", async () => {
+	const harness = createHarness();
+	const trackA = { id: "track-a", title: "Track A", duration: 180000 };
+	const trackB = { id: "track-b", title: "Track B", duration: 180000 };
+
+	await harness.bus.action(
+		harness.playerId,
+		{ type: "PLAY", track: trackA },
+		{
+			requestId: "req-1",
+			signal: new AbortController().signal,
+			priority: 10,
+		},
+	);
+	harness.queue.add(trackB);
+
+	const abortController = new AbortController();
+	// Abort at the instant the queue is advanced: the worst window for the old code, which
+	// consumed the queue and then returned false leaving the ended-but-still-active session.
+	const originalNext = harness.queue.next.bind(harness.queue);
+	let abortedOnAdvance = false;
+	harness.queue.next = (ignoreLoop) => {
+		const result = originalNext(ignoreLoop);
+		if (!abortedOnAdvance) {
+			abortedOnAdvance = true;
+			abortController.abort();
+		}
+		return result;
+	};
+
+	await harness.player.skip({ signal: abortController.signal });
+	// Invariant: the handover is all-or-nothing. The queue must never be consumed while the old
+	// session is still the active one; either the skip completed, or nothing was touched.
+	const activeTrack = harness.sessionController.current(harness.playerId)?.track?.id;
+	const queueIds = harness.queue.getTracks().map((track) => track.id);
+	if (activeTrack === "track-a") {
+		assert.deepEqual(queueIds, ["track-b"], "a cancelled skip must not consume the queue while the old session stays active");
+	} else {
+		assert.equal(activeTrack, "track-b", "a committed handover must have started the successor");
+		await waitFor(() => harness.played.includes("track-b"));
+	}
+
+	await harness.orchestrator.dispose();
+	harness.player.destroy();
+});
+
+test("A skip cancelled after it commits keeps the handover complete instead of stranding the player", async () => {
+	const harness = createHarness();
+	const trackA = { id: "track-a", title: "Track A", duration: 180000 };
+	const trackB = { id: "track-b", title: "Track B", duration: 180000 };
+
+	await harness.bus.action(
+		harness.playerId,
+		{ type: "PLAY", track: trackA },
+		{
+			requestId: "req-1",
+			signal: new AbortController().signal,
+			priority: 10,
+		},
+	);
+	harness.queue.add(trackB);
+
+	const abortController = new AbortController();
+	// Cancel while the new track is starting — i.e. after the queue was advanced and the old
+	// session ended. The handover must still finish, not leave an ended session with no successor.
+	harness.bus.registerRpc("controller.track.loadWithRecovery", async (track) => {
+		abortController.abort();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		return { track, stream: { stream: null, remote: false } };
+	});
+
+	await harness.player.skip({ signal: abortController.signal });
+	// The Player facade reports a late abort as `false`, but the handover itself must have
+	// completed: a new active session exists and its track actually started.
+	assert.equal(harness.sessionController.current(harness.playerId)?.track?.id, "track-b");
+	assert.equal(harness.orchestrator.getCurrentSession(harness.playerId)?.track?.id, "track-b");
+	await waitFor(() => harness.played.includes("track-b"));
+
+	await harness.orchestrator.dispose();
+	harness.player.destroy();
+});
