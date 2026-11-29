@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"><title>Initial idle state check</title></head>
+<body>
+<iframe id="app" src="index.html" width="100%" height="600"></iframe>
+<pre id="out">running</pre>
+<script>
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const lines = [];
+function out() { document.getElementById('out').textContent = lines.join('\n'); }
+function check(name, cond, detail) {
+  lines.push((cond ? 'PASS' : 'FAIL') + ' | ' + name + (detail ? ' | ' + detail : ''));
+  out();
+}
+async function main() {
+  const frame = document.getElementById('app');
+  await new Promise(r => frame.addEventListener('load', r, { once: true }));
+  const w = frame.contentWindow;
+  for (let i = 0; i < 50 && !w.songs; i++) await sleep(100);
+  await sleep(400);
+  const s = w.ezPiano.getState();
+  check('no active session on load', s.sessionType === null, s.sessionType);
+  check('no timers', s.pendingSessionTimers === 0);
+  check('no highlights', s.playingKeys.length === 0 && s.activeKeys.length === 0);
+  check('no indicators', s.indicators.length === 0);
+  check('no held notes', s.heldSessionNotes.length === 0 && s.heldUserNotes.length === 0);
+  check('Now Playing hidden', s.nowPlayingVisible === false);
+  check('Play Song idle text', s.buttons.playSong.text === 'Play Song ▼' && !s.buttons.playSong.active && !s.buttons.playSong.disabled);
+  check('Learn idle text', s.buttons.learn.text === 'Learn' && !s.buttons.learn.active && !s.buttons.learn.disabled);
+  check('PLAY idle', s.buttons.play.text === 'PLAY' && !s.buttons.play.active && !s.buttons.play.disabled);
+  check('REC idle', s.buttons.rec.text === 'REC' && !s.buttons.rec.active && !s.buttons.rec.disabled);
+  check('default song selected', s.currentSong === 'fur-elise', s.currentSong);
+  check('not recording', s.isRecording === false);
+  const fails = lines.filter(l => l.startsWith('FAIL')).length;
+  window.__idleDone = { fail: fails, pass: lines.length - fails };
+  document.title = 'HARNESS_DONE ' + fails + '_FAIL';
+}
+main().catch(e => { lines.push('FATAL ' + e.stack); out(); window.__idleDone = { fail: -1 }; });
+</script>
+</body>
+</html>

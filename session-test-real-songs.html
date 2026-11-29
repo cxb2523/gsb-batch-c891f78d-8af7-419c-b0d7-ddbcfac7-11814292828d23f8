@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>EZ Piano real-song & edge-case harness</title>
+<style>body{font-family:monospace;margin:20px}#results{white-space:pre-wrap;background:#f4f4f4;padding:10px}</style>
+</head>
+<body>
+<iframe id="app" src="index.html" width="100%" height="600"></iframe>
+<pre id="results">RUNNING...</pre>
+<script>
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const results = [];
+let passCount = 0, failCount = 0;
+function check(name, condition, detail) {
+  const ok = !!condition;
+  if (ok) passCount++; else failCount++;
+  results.push((ok ? 'PASS' : 'FAIL') + ' | ' + name + (detail ? ' | ' + detail : ''));
+  document.getElementById('results').textContent = results.join('\n');
+}
+
+async function run() {
+  const frame = document.getElementById('app');
+  await new Promise(r => frame.addEventListener('load', r, { once: true }));
+  const w = frame.contentWindow;
+  for (let i = 0; i < 50 && !w.songs; i++) await sleep(100);
+  const ez = w.ezPiano;
+  check('debug API present', !!ez);
+
+  // ------------------------------------------------------------------
+  // R1: every built-in song transposes and its first playable note maps
+  //     to a real keyboard key (data format / transposition unchanged).
+  // ------------------------------------------------------------------
+  const ids = Object.keys(w.songs);
+  check('all 17 built-in songs present', ids.length === 17, ids.length + ' songs');
+  let transposeFailures = [];
+  ids.forEach(id => {
+    const t = ez.getTransposedSong(id);
+    if (!t || !t.length) { transposeFailures.push(id + ':empty'); return; }
+    const firstPlayable = t.find(n => n.note !== 'rest' && n.note !== 'pause');
+    if (!firstPlayable || !firstPlayable.key) transposeFailures.push(id + ':no-key');
+    else if (!w.document.querySelector('.key[data-key="' + firstPlayable.key + '"]')) {
+      transposeFailures.push(id + ':key-not-on-keyboard(' + firstPlayable.key + ')');
+    }
+  });
+  check('R1 every song transposes to playable keys', transposeFailures.length === 0,
+    transposeFailures.join('; ') || 'all ok');
+
+  // ------------------------------------------------------------------
+  // R2: real fur-elise starts, gets cancelled by switching to ode-to-joy
+  // ------------------------------------------------------------------
+  ez.selectSong('fur-elise');
+  ez.playSong('fur-elise');
+  await sleep(150);
+  let s = ez.getState();
+  check('R2 fur-elise session starts', s.sessionType === 'song' && s.sessionSong === 'fur-elise');
+  check('R2 fur-elise label', /fur elise/i.test(s.nowPlayingText), s.nowPlayingText);
+  ez.playSong('ode-to-joy');
+  await sleep(80);
+  s = ez.getState();
+  check('R2 switched to ode-to-joy', s.sessionSong === 'ode-to-joy' && s.sessionType === 'song');
+  ez.stop();
+  await sleep(60);
+  s = ez.getState();
+  check('R2 stopped cleanly', s.sessionType === null && s.playingKeys.length === 0);
+
+  // ------------------------------------------------------------------
+  // R3: learn mode on a real song (twinkle-twinkle) - first note indicator
+  // ------------------------------------------------------------------
+  ez.selectSong('twinkle-twinkle');
+  ez.enterLearnMode();
+  await sleep(80);
+  s = ez.getState();
+  const expected = ez.getTransposedSong('twinkle-twinkle')
+    .find(n => n.note !== 'rest' && n.note !== 'pause');
+  check('R3 twinkle learn session', s.sessionType === 'learn' && s.sessionSong === 'twinkle-twinkle');
+  check('R3 indicator on first real note',
+    s.indicators.length === 1 && s.indicators[0].key === expected.key,
+    JSON.stringify(s.indicators) + ' expected ' + expected.key);
+
+  // Correct key advances the step
+  const correctKey = expected.key;
+  w.document.querySelector('.key[data-key="' + correctKey + '"]')
+    .dispatchEvent(new w.MouseEvent('mousedown', { bubbles: true }));
+  await sleep(400);
+  s = ez.getState();
+  check('R3 correct key advances learn step', s.learnStep === 1, 'step=' + s.learnStep);
+  ez.exitLearnMode();
+  await sleep(60);
+  s = ez.getState();
+  check('R3 learn exit clean', s.sessionType === null && s.indicators.length === 0);
+
+  // ------------------------------------------------------------------
+  // R4: song starting with a rest -> indicator skips to first playable
+  // ------------------------------------------------------------------
+  ez.setCustomSong('rest-lead', [
+    { note: 'rest', duration: 200 },
+    { note: 'pause', duration: 100 },
+    { note: 'e4', key: 'h', duration: 150, gap: 10, velocity: 0.7 }
+  ]);
+  ez.selectSong('rest-lead');
+  ez.enterLearnMode();
+  await sleep(80);
+  s = ez.getState();
+  check('R4 rest notes skipped, indicator on first playable',
+    s.indicators.length === 1 && s.indicators[0].key === 'h',
+    JSON.stringify(s.indicators));
+  ez.exitLearnMode();
+
+  // ------------------------------------------------------------------
+  // R5: rapid-fire session churn (song -> learn -> recording -> song -> stop)
+  //     must never leave duplicate sessions or stuck state
+  // ------------------------------------------------------------------
+  ez.setRecordedNotes([
+    { key: 'f', startTime: 80, endTime: 180, velocity: 0.8 },
+    { key: 'g', startTime: 220, endTime: 320, velocity: 0.8 }
+  ]);
+  ez.playSong('fur-elise');
+  await sleep(60);
+  ez.enterLearnMode();
+  await sleep(60);
+  check('R5 after enter learn: single learn session',
+    ez.getState().sessionType === 'learn');
+  ez.playRecording();
+  await sleep(60);
+  check('R5 recording replaced learn', ez.getState().sessionType === 'recording');
+  check('R5 no indicators linger', ez.getState().indicators.length === 0);
+  ez.playSong('ode-to-joy');
+  await sleep(60);
+  check('R5 song replaced recording',
+    ez.getState().sessionType === 'song' && ez.getState().sessionSong === 'ode-to-joy');
+  check('R5 PLAY button not stuck active', !ez.getState().buttons.play.active);
+  ez.stop();
+  await sleep(60);
+  s = ez.getState();
+  check('R5 final idle consistent',
+    s.sessionType === null && s.playingKeys.length === 0 &&
+    s.heldSessionNotes.length === 0 && s.indicators.length === 0 &&
+    !s.nowPlayingVisible && s.buttons.playSong.text === 'Play Song ▼' &&
+    s.buttons.learn.text === 'Learn',
+    JSON.stringify(s));
+  await sleep(700); // let any un-cancelled timers fire
+  s = ez.getState();
+  check('R5 no ghost timers after churn', s.sessionType === null && s.playingKeys.length === 0);
+
+  // ------------------------------------------------------------------
+  // R6: user-held note survives a session stop (only session notes killed)
+  // ------------------------------------------------------------------
+  // Simulate a user pressing key 'a' (G3) directly via the public API pair.
+  w.playNote('a', false, 0.8);
+  await sleep(30);
+  check('R6 user note registered', ez.getState().heldUserNotes.includes('a'));
+  ez.playSong('fur-elise');
+  await sleep(120);
+  ez.stop();
+  await sleep(60);
+  check('R6 user-held note preserved across session stop',
+    ez.getState().heldUserNotes.includes('a'),
+    JSON.stringify(ez.getState().heldUserNotes));
+  w.releaseNote('a', false);
+  check('R6 user note released cleanly', !ez.getState().heldUserNotes.includes('a'));
+
+  // ------------------------------------------------------------------
+  // R7: learn mode toggled off while a correct-key timer is pending
+  // ------------------------------------------------------------------
+  ez.selectSong('twinkle-twinkle');
+  ez.enterLearnMode();
+  await sleep(80);
+  const firstKey = ez.getState().indicators[0].key;
+  w.document.querySelector('.key[data-key="' + firstKey + '"]')
+    .dispatchEvent(new w.MouseEvent('mousedown', { bubbles: true }));
+  // Exit within the 300ms advance window
+  await sleep(40);
+  ez.exitLearnMode();
+  await sleep(400); // pending trackTimeout would have fired here if not cancelled
+  s = ez.getState();
+  check('R7 no indicator resurrects after exit', s.indicators.length === 0,
+    JSON.stringify(s.indicators));
+  check('R7 session stays null after pending timer window', s.sessionType === null);
+
+  // ------------------------------------------------------------------
+  // R8: starting a recording cancels a running song session
+  // ------------------------------------------------------------------
+  ez.playSong('fur-elise');
+  await sleep(120);
+  check('R8 song playing before rec', ez.getState().sessionType === 'song');
+  ez.toggleRecording();
+  await sleep(80);
+  s = ez.getState();
+  check('R8 recording cancels song session', s.sessionType === null && s.isRecording === true,
+    JSON.stringify({ session: s.sessionType, rec: s.isRecording }));
+  check('R8 song visuals cleared on rec start',
+    s.playingKeys.length === 0 && !s.nowPlayingVisible && !s.buttons.playSong.active);
+  ez.toggleRecording(); // stop recording
+  check('R8 recording stopped cleanly', ez.getState().isRecording === false);
+
+  // ------------------------------------------------------------------
+  // R9: REC is disabled while learn mode is active
+  // ------------------------------------------------------------------
+  ez.selectSong('twinkle-twinkle');
+  ez.enterLearnMode();
+  await sleep(60);
+  check('R9 REC disabled in learn mode', ez.getState().buttons.rec.disabled === true);
+  ez.exitLearnMode();
+  check('R9 REC re-enabled after learn exit', ez.getState().buttons.rec.disabled === false);
+
+  results.push('');
+  results.push('TOTAL: ' + (passCount + failCount) + '  PASS: ' + passCount + '  FAIL: ' + failCount);
+  document.getElementById('results').textContent = results.join('\n');
+  document.title = 'HARNESS_DONE ' + failCount + '_FAIL';
+  window.__harnessDone = { pass: passCount, fail: failCount, lines: results };
+}
+run().catch(err => {
+  results.push('HARNESS_ERROR: ' + (err && err.stack ? err.stack : String(err)));
+  document.getElementById('results').textContent = results.join('\n');
+  window.__harnessDone = { pass: passCount, fail: -1, lines: results };
+});
+</script>
+</body>
+</html>

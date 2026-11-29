@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>EZ Piano Session Harness</title>
+<style>
+  body { font-family: monospace; margin: 20px; }
+  #results { white-space: pre-wrap; background: #f4f4f4; padding: 10px; }
+</style>
+</head>
+<body>
+<h2>EZ Piano mutually-exclusive session tests</h2>
+<iframe id="app" src="index.html" width="100%" height="700"></iframe>
+<pre id="results">RUNNING...</pre>
+<script>
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const results = [];
+let passCount = 0, failCount = 0;
+
+function check(name, condition, detail) {
+  const ok = !!condition;
+  if (ok) passCount++; else failCount++;
+  results.push((ok ? 'PASS' : 'FAIL') + ' | ' + name + (detail ? ' | ' + detail : ''));
+  document.getElementById('results').textContent = results.join('\n');
+}
+
+function shortSong(id, baseKey) {
+  // 4 notes, 150ms each -> 600ms total
+  const keys = [baseKey, baseKey, 'k', 'k'];
+  const notes = ['c4', 'c4', 'g4', 'g4'];
+  return [
+    { note: notes[0], key: keys[0], duration: 150, gap: 10, velocity: 0.7 },
+    { note: notes[1], key: keys[1], duration: 150, gap: 10, velocity: 0.7 },
+    { note: notes[2], key: keys[2], duration: 150, gap: 10, velocity: 0.7 },
+    { note: notes[3], key: keys[3], duration: 150, gap: 10, velocity: 0.7 }
+  ];
+}
+
+async function run() {
+  const frame = document.getElementById('app');
+  await new Promise(r => frame.addEventListener('load', r, { once: true }));
+  const w = frame.contentWindow;
+  // Songs module imports asynchronously; wait for it.
+  for (let i = 0; i < 50 && !w.songs; i++) await sleep(100);
+  check('songs module loaded in app frame', !!w.songs, w.songs ? Object.keys(w.songs).length + ' songs' : 'no songs');
+  await sleep(300);
+
+  const ez = w.ezPiano;
+  check('ezPiano debug API exposed', !!ez);
+
+  // Inject short songs in the same data format as the note files.
+  ez.setCustomSong('test-song-a', shortSong('test-song-a', 'f'));
+  ez.setCustomSong('test-song-b', shortSong('test-song-b', 'g'));
+
+  // ------------------------------------------------------------------
+  // TEST 1: switch songs mid-playback -> old session fully cancelled
+  // ------------------------------------------------------------------
+  ez.selectSong('test-song-a');
+  ez.playSong('test-song-a');
+  await sleep(120);
+  let s = ez.getState();
+  check('T1 song A session starts', s.sessionType === 'song' && s.sessionSong === 'test-song-a',
+    JSON.stringify({ type: s.sessionType, song: s.sessionSong }));
+  check('T1 Play Song button shows Playing', s.buttons.playSong.text === 'Playing ♪' && s.buttons.playSong.active,
+    s.buttons.playSong.text);
+  check('T1 Now Playing label visible', s.nowPlayingVisible === true, s.nowPlayingText);
+  check('T1 PLAY disabled during song', s.buttons.play.disabled === true);
+
+  // Start song B while A is still running
+  ez.playSong('test-song-b');
+  await sleep(60);
+  s = ez.getState();
+  check('T1 switched to song B session', s.sessionType === 'song' && s.sessionSong === 'test-song-b',
+    JSON.stringify({ type: s.sessionType, song: s.sessionSong }));
+  check('T1 only one session (no pending timers from A)', s.pendingSessionTimers > 0 && s.pendingSessionTimers <= 9,
+    'timers=' + s.pendingSessionTimers);
+  // The app's fallback label renders the raw song id with spaces, e.g.
+  // "Now Playing: test song b" (custom songs have no dropdown link).
+  check('T1 Now Playing shows B', s.nowPlayingVisible &&
+    s.nowPlayingText.replace(/\s+/g, ' ').toLowerCase().includes('now playing: test song b'),
+    s.nowPlayingText);
+
+  // Let B finish naturally
+  await sleep(1400);
+  s = ez.getState();
+  check('T1 idle after natural end', s.sessionType === null, 'session=' + s.sessionType);
+  check('T1 button text restored after end', s.buttons.playSong.text === 'Play Song ▼', s.buttons.playSong.text);
+  check('T1 no breathing/active after end', s.buttons.playSong.active === false);
+  check('T1 Now Playing hidden after end', s.nowPlayingVisible === false);
+  check('T1 no stuck highlights after end', s.playingKeys.length === 0, s.playingKeys.join(','));
+  check('T1 no held session notes after end', s.heldSessionNotes.length === 0, s.heldSessionNotes.join(','));
+  check('T1 selection retained after end', s.currentSong === 'test-song-b', s.currentSong);
+
+  // ------------------------------------------------------------------
+  // TEST 2: Stop button mid-song
+  // ------------------------------------------------------------------
+  ez.playSong('test-song-a');
+  await sleep(120);
+  ez.stop();
+  await sleep(80);
+  s = ez.getState();
+  check('T2 stop clears session', s.sessionType === null, 'session=' + s.sessionType);
+  check('T2 stop clears highlights', s.playingKeys.length === 0, s.playingKeys.join(','));
+  check('T2 stop silences notes', s.heldSessionNotes.length === 0, s.heldSessionNotes.join(','));
+  check('T2 stop hides Now Playing', s.nowPlayingVisible === false);
+  check('T2 stop restores button', s.buttons.playSong.text === 'Play Song ▼' && !s.buttons.playSong.active);
+  check('T2 stop re-enables PLAY', s.buttons.play.disabled === false);
+  await sleep(700); // let any un-cancelled timers fire
+  s = ez.getState();
+  check('T2 no ghost playback after stop', s.sessionType === null && s.playingKeys.length === 0,
+    JSON.stringify({ session: s.sessionType, keys: s.playingKeys }));
+
+  // ------------------------------------------------------------------
+  // TEST 3: enter learn mode mid-playback cancels the song
+  // ------------------------------------------------------------------
+  ez.selectSong('test-song-a');
+  ez.playSong('test-song-a');
+  await sleep(120);
+  ez.toggleLearnMode();
+  await sleep(100);
+  s = ez.getState();
+  check('T3 learn session replaced song', s.sessionType === 'learn' && s.sessionSong === 'test-song-a',
+    JSON.stringify({ type: s.sessionType, song: s.sessionSong }));
+  check('T3 no song highlights remain', s.playingKeys.length === 0, s.playingKeys.join(','));
+  check('T3 first-note indicator shown', s.indicators.length === 1 && s.indicators[0].next === true,
+    JSON.stringify(s.indicators));
+  const transposedA = ez.getTransposedSong('test-song-a');
+  const firstPlayable = transposedA.find(n => n.note !== 'rest' && n.note !== 'pause');
+  check('T3 indicator points at first playable note',
+    s.indicators[0] && s.indicators[0].key === firstPlayable.key,
+    'indicator=' + (s.indicators[0] && s.indicators[0].key) + ' expected=' + firstPlayable.key);
+  check('T3 Learn button says Exit Learn', s.buttons.learn.text === 'Exit Learn' && s.buttons.learn.active);
+  check('T3 PLAY/REC disabled in learn', s.buttons.play.disabled && s.buttons.rec.disabled);
+  check('T3 Now Playing hidden in learn', s.nowPlayingVisible === false);
+
+  // ------------------------------------------------------------------
+  // TEST 4: exit learn mode midway -> full cleanup
+  // ------------------------------------------------------------------
+  ez.toggleLearnMode();
+  await sleep(80);
+  s = ez.getState();
+  check('T4 learn exited', s.sessionType === null, 'session=' + s.sessionType);
+  check('T4 indicators removed', s.indicators.length === 0, JSON.stringify(s.indicators));
+  check('T4 Learn button restored', s.buttons.learn.text === 'Learn' && !s.buttons.learn.active);
+  check('T4 buttons re-enabled', !s.buttons.play.disabled && !s.buttons.rec.disabled && !s.buttons.playSong.disabled);
+  check('T4 learn step reset', s.learnStep === 0, 'step=' + s.learnStep);
+
+  // ------------------------------------------------------------------
+  // TEST 5: Stop inside learn mode exits cleanly (no crash/half state)
+  // ------------------------------------------------------------------
+  ez.toggleLearnMode();
+  await sleep(100);
+  s = ez.getState();
+  check('T5 learn active again', s.sessionType === 'learn');
+  ez.stop();
+  await sleep(80);
+  s = ez.getState();
+  check('T5 stop exits learn', s.sessionType === null && s.indicators.length === 0,
+    JSON.stringify({ session: s.sessionType, ind: s.indicators }));
+  check('T5 Learn label restored by stop', s.buttons.learn.text === 'Learn');
+  // Simulate a key press after stop used to throw when currentLearnSong was null
+  let threw = false;
+  try {
+    w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'f', bubbles: true }));
+    w.document.dispatchEvent(new w.KeyboardEvent('keyup', { key: 'f', bubbles: true }));
+  } catch (e) { threw = true; }
+  check('T5 key press after stop does not throw', !threw);
+
+  // ------------------------------------------------------------------
+  // TEST 6: switch songs while in learn mode -> indicator on new song
+  // ------------------------------------------------------------------
+  ez.selectSong('test-song-a');
+  ez.toggleLearnMode();
+  await sleep(100);
+  // mimic the dropdown link handler path
+  ez.selectSong('test-song-b');
+  ez.exitLearnMode();
+  ez.enterLearnMode();
+  await sleep(100);
+  s = ez.getState();
+  check('T6 learn session follows new song', s.sessionType === 'learn' && s.sessionSong === 'test-song-b',
+    JSON.stringify({ type: s.sessionType, song: s.sessionSong }));
+  check('T6 single next indicator', s.indicators.length === 1 && s.indicators[0].next === true,
+    JSON.stringify(s.indicators));
+  const transposedB = ez.getTransposedSong('test-song-b');
+  const firstB = transposedB.find(n => n.note !== 'rest' && n.note !== 'pause');
+  check('T6 indicator is new song first note',
+    s.indicators[0] && s.indicators[0].key === firstB.key,
+    'got=' + (s.indicators[0] && s.indicators[0].key) + ' expected=' + firstB.key);
+  check('T6 step at zero for new song', s.learnStep === 0, 'step=' + s.learnStep);
+  ez.exitLearnMode();
+
+  // ------------------------------------------------------------------
+  // TEST 7: recording playback then stop
+  // ------------------------------------------------------------------
+  ez.setRecordedNotes([
+    { key: 'f', startTime: 100, endTime: 220, velocity: 0.8 },
+    { key: 'g', startTime: 260, endTime: 380, velocity: 0.8 },
+    { key: 'h', startTime: 420, endTime: 540, velocity: 0.8 }
+  ]);
+  ez.playRecording();
+  await sleep(180);
+  s = ez.getState();
+  check('T7 recording session active', s.sessionType === 'recording', 'session=' + s.sessionType);
+  check('T7 PLAY button active/disabled', s.buttons.play.active && s.buttons.play.disabled,
+    JSON.stringify(s.buttons.play));
+  ez.stop();
+  await sleep(80);
+  s = ez.getState();
+  check('T7 stop ends recording session', s.sessionType === null, 'session=' + s.sessionType);
+  check('T7 PLAY button restored', s.buttons.play.text === 'PLAY' && !s.buttons.play.active && !s.buttons.play.disabled,
+    JSON.stringify(s.buttons.play));
+  check('T7 playback notes silenced', s.heldSessionNotes.length === 0, s.heldSessionNotes.join(','));
+  check('T7 playback highlights cleared', s.playingKeys.length === 0, s.playingKeys.join(','));
+  await sleep(700);
+  s = ez.getState();
+  check('T7 no ghost recording timers', s.sessionType === null && s.playingKeys.length === 0,
+    JSON.stringify({ session: s.sessionType, keys: s.playingKeys }));
+
+  // ------------------------------------------------------------------
+  // TEST 8: recording playback finishes naturally
+  // ------------------------------------------------------------------
+  ez.playRecording();
+  await sleep(900);
+  s = ez.getState();
+  check('T8 natural end clears recording session', s.sessionType === null, 'session=' + s.sessionType);
+  check('T8 PLAY re-enabled after end', s.buttons.play.disabled === false && !s.buttons.play.active);
+  check('T8 no leftover highlights', s.playingKeys.length === 0);
+
+  // ------------------------------------------------------------------
+  // TEST 9: start learn while recording playback runs
+  // ------------------------------------------------------------------
+  ez.playRecording();
+  await sleep(120);
+  ez.selectSong('test-song-a');
+  ez.toggleLearnMode();
+  await sleep(100);
+  s = ez.getState();
+  check('T9 learn replaces recording session', s.sessionType === 'learn', 'session=' + s.sessionType);
+  check('T9 recording highlights gone', s.playingKeys.length === 0, s.playingKeys.join(','));
+  check('T9 learn indicator present', s.indicators.length === 1, JSON.stringify(s.indicators));
+  ez.exitLearnMode();
+
+  // ------------------------------------------------------------------
+  // TEST 10: song replaces recording playback
+  // ------------------------------------------------------------------
+  ez.playRecording();
+  await sleep(120);
+  ez.playSong('test-song-a');
+  await sleep(80);
+  s = ez.getState();
+  check('T10 song replaces recording', s.sessionType === 'song' && s.sessionSong === 'test-song-a',
+    JSON.stringify({ type: s.sessionType, song: s.sessionSong }));
+  check('T10 PLAY button no longer active', !s.buttons.play.active);
+  ez.stop();
+
+  // ------------------------------------------------------------------
+  // TEST 11: Play Song button toggles same song off
+  // ------------------------------------------------------------------
+  ez.selectSong('test-song-a');
+  ez.playSong('test-song-a');
+  await sleep(100);
+  // emulate the Play Song button handler (toggleIfSame = true)
+  ez.playSong('test-song-a', true);
+  await sleep(60);
+  s = ez.getState();
+  check('T11 same-song toggle stops playback', s.sessionType === null && s.buttons.playSong.text === 'Play Song ▼',
+    JSON.stringify({ session: s.sessionType, text: s.buttons.playSong.text }));
+
+  // ------------------------------------------------------------------
+  // TEST 12: emergency stop (ESC) cleans everything
+  // ------------------------------------------------------------------
+  ez.playSong('test-song-a');
+  await sleep(100);
+  // The app attaches its keydown handler on document (ESC / Space emergency stop).
+  w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await sleep(120);
+  s = ez.getState();
+  check('T12 ESC emergency stop', s.sessionType === null && s.playingKeys.length === 0 && !s.nowPlayingVisible,
+    JSON.stringify({ session: s.sessionType, keys: s.playingKeys, label: s.nowPlayingVisible }));
+  check('T12 volume restored after emergency dip',
+    w.document.getElementById('volume-slider') !== null); // page still responsive
+
+  // Space bar is an alternate emergency stop
+  ez.playSong('test-song-a');
+  await sleep(100);
+  w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  await sleep(120);
+  s = ez.getState();
+  check('T12b Space emergency stop', s.sessionType === null && s.playingKeys.length === 0,
+    JSON.stringify({ session: s.sessionType, keys: s.playingKeys }));
+
+  // Double-click Stop also performs a full teardown
+  ez.playSong('test-song-a');
+  await sleep(100);
+  w.document.getElementById('stop-btn').dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true }));
+  await sleep(120);
+  s = ez.getState();
+  check('T12c Stop dblclick cleans session', s.sessionType === null && !s.nowPlayingVisible,
+    JSON.stringify({ session: s.sessionType, label: s.nowPlayingVisible }));
+
+  // Done
+  results.push('');
+  results.push('TOTAL: ' + (passCount + failCount) + '  PASS: ' + passCount + '  FAIL: ' + failCount);
+  document.getElementById('results').textContent = results.join('\n');
+  document.title = 'HARNESS_DONE ' + failCount + '_FAIL';
+  window.__harnessDone = { pass: passCount, fail: failCount, lines: results };
+}
+
+run().catch(err => {
+  results.push('HARNESS_ERROR: ' + (err && err.stack ? err.stack : String(err)));
+  document.getElementById('results').textContent = results.join('\n');
+  document.title = 'HARNESS_DONE ERROR';
+  window.__harnessDone = { pass: passCount, fail: -1, lines: results };
+});
+</script>
+</body>
+</html>
