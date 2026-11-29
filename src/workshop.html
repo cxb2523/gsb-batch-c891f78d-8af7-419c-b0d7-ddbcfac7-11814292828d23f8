@@ -1,0 +1,714 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoxelWeave Studio — 低多边形纹理工坊</title>
+<meta name="description" content="VoxelWeave Studio：在浏览器内把调色板织成可平铺的低多边形纹理图集，并导出 PNG 与 JSON 清单。">
+<style>
+  :root{
+    --bg:#0e1117; --bg-2:#151a23; --bg-3:#1c2330; --line:#2a3444;
+    --text:#e8edf6; --muted:#93a1b7; --accent:#5ad1c4; --accent-2:#7aa2ff;
+    --danger:#ff6b6b; --ok:#5ad18a; --warn:#ffc857; --radius:12px;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;}
+  body{
+    background:radial-gradient(1200px 600px at 80% -10%, #1b2740 0%, transparent 60%), var(--bg);
+    color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",Helvetica,Arial,sans-serif;
+    font-size:14px; line-height:1.55; -webkit-font-smoothing:antialiased;
+  }
+  .topbar{
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:14px 22px; border-bottom:1px solid var(--line);
+    background:rgba(15,19,27,.72); backdrop-filter:blur(8px);
+    position:sticky; top:0; z-index:5;
+  }
+  .brand{display:flex; align-items:baseline; gap:10px; font-weight:700; letter-spacing:.2px;}
+  .brand .logo{color:var(--accent); font-size:18px;}
+  .brand .tag{font-weight:400; font-size:12px; color:var(--muted);}
+  .boot-status{font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:999px; padding:3px 10px;}
+  .boot-status.ready{color:var(--ok); border-color:rgba(90,209,138,.35);}
+  .workspace{
+    display:grid; grid-template-columns:minmax(320px,380px) minmax(0,1fr);
+    gap:22px; padding:22px; max-width:1440px; margin:0 auto; align-items:start;
+  }
+  .panel{
+    background:linear-gradient(180deg,var(--bg-2),var(--bg)); border:1px solid var(--line);
+    border-radius:var(--radius); padding:18px; position:sticky; top:76px;
+  }
+  .panel fieldset{border:1px solid var(--line); border-radius:10px; padding:10px 12px 14px; margin:0 0 16px;}
+  .panel legend{padding:0 6px; font-size:12px; color:var(--muted); letter-spacing:.3px;}
+  .panel legend .hint{color:#5f6d84; font-size:11px;}
+  textarea#palette-input{
+    width:100%; resize:vertical; min-height:132px; background:var(--bg-3); color:var(--text);
+    border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    font-size:13px; line-height:1.6; letter-spacing:.5px; outline:none;
+  }
+  textarea#palette-input:focus{border-color:var(--accent-2); box-shadow:0 0 0 3px rgba(122,162,255,.16);}
+  .swatches{display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; min-height:20px;}
+  .swatch{display:flex; align-items:center; gap:6px; background:var(--bg-3); border:1px solid var(--line);
+    border-radius:999px; padding:2px 8px 2px 3px; font-size:11px; color:var(--muted);}
+  .swatch i{display:inline-block; width:16px; height:16px; border-radius:50%; border:1px solid rgba(255,255,255,.18);}
+  .swatch b{color:var(--text); font-weight:600;}
+  .grid-params{display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:16px;}
+  .grid-params label{display:flex; flex-direction:column; gap:6px; font-size:12px; color:var(--muted);}
+  .grid-params label.full{grid-column:1 / -1;}
+  .grid-params input{
+    width:100%; background:var(--bg-3); color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:8px 10px; font-size:14px; outline:none; font-variant-numeric:tabular-nums;
+  }
+  .grid-params input:focus{border-color:var(--accent-2); box-shadow:0 0 0 3px rgba(122,162,255,.16);}
+  .actions{display:flex; gap:10px; margin-bottom:14px;}
+  .btn{
+    flex:1; border:1px solid var(--line); background:var(--bg-3); color:var(--text);
+    border-radius:10px; padding:11px 14px; font-size:14px; font-weight:600; cursor:pointer;
+    transition:transform .06s ease, border-color .15s ease, background .15s ease;
+  }
+  .btn:hover{border-color:#3a4a63;}
+  .btn:active{transform:translateY(1px);}
+  .btn:focus-visible{outline:2px solid var(--accent-2); outline-offset:2px;}
+  .btn.primary{background:linear-gradient(180deg,#2fb9ad,#219087); border-color:#2fb9ad; color:#041714;}
+  .btn.primary:hover{filter:brightness(1.06);}
+  .btn.busy{position:relative; color:transparent;}
+  .btn.busy::after{content:""; position:absolute; inset:0; margin:auto; width:16px; height:16px;
+    border:2px solid rgba(4,23,20,.35); border-top-color:#041714; border-radius:50%; animation:spin .8s linear infinite;}
+  @keyframes spin{to{transform:rotate(360deg);}}
+  .error-panel{
+    border:1px solid rgba(255,107,107,.4); background:rgba(255,107,107,.09); color:#ffd6d6;
+    border-radius:10px; padding:10px 12px; margin-bottom:12px; font-size:12.5px;
+  }
+  .error-panel[hidden]{display:none;}
+  .error-panel ul{margin:0; padding-left:18px;}
+  .error-panel li{margin:2px 0;}
+  .error-panel .title{font-weight:700; color:#ff9d9d; margin-bottom:4px;}
+  .status-line{min-height:20px; font-size:12.5px; color:var(--muted);}
+  .status-line.ok{color:var(--ok);}
+  .status-line.warn{color:var(--warn);}
+  .status-line.err{color:var(--danger);}
+  .stage{min-width:0;}
+  .canvas-wrap{
+    position:relative; display:flex; align-items:center; justify-content:center;
+    background:
+      linear-gradient(45deg,#121821 25%,transparent 25%),
+      linear-gradient(-45deg,#121821 25%,transparent 25%),
+      linear-gradient(45deg,transparent 75%,#121821 75%),
+      linear-gradient(-45deg,transparent 75%,#121821 75%);
+    background-size:22px 22px; background-position:0 0,0 11px,11px -11px,-11px 0;
+    background-color:var(--bg-2);
+    border:1px solid var(--line); border-radius:var(--radius);
+    padding:18px; min-height:360px;
+  }
+  canvas#preview-canvas{
+    max-width:100%; max-height:62vh; display:block;
+    image-rendering:pixelated; image-rendering:crisp-edges;
+    box-shadow:0 12px 40px rgba(0,0,0,.45); border-radius:4px; background:#0b0e13;
+  }
+  canvas#preview-canvas.empty{display:none;}
+  .preview-empty{
+    position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+    color:var(--muted); font-size:14px; text-align:center; padding:24px; pointer-events:none;
+  }
+  .preview-empty[hidden]{display:none;}
+  .meta{display:flex; flex-wrap:wrap; gap:8px 18px; margin-top:14px; font-size:12.5px; color:var(--muted);}
+  .meta b{color:var(--text); font-weight:600; font-variant-numeric:tabular-nums;}
+  .legend{margin-top:16px; display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px;}
+  .legend .item{display:flex; align-items:center; gap:8px; background:var(--bg-2);
+    border:1px solid var(--line); border-radius:8px; padding:6px 9px; font-size:12px; color:var(--muted);}
+  .legend .item i{width:18px; height:18px; border-radius:4px; border:1px solid rgba(255,255,255,.2); flex:0 0 auto;}
+  .legend .item b{color:var(--text);}
+  @media (max-width:860px){
+    .workspace{grid-template-columns:1fr; padding:14px; gap:16px;}
+    .panel{position:static;}
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo" aria-hidden="true">◧</span>VoxelWeave Studio
+    <span class="tag">低多边形纹理工坊</span>
+  </div>
+  <div id="boot-status" class="boot-status" data-testid="boot-status">正在注入工坊内容…</div>
+</header>
+
+<main class="workspace">
+  <section class="panel" aria-label="织格控制面板" data-testid="control-panel">
+    <fieldset>
+      <legend>调色板 <span class="hint">每行一个 #RRGGBB</span></legend>
+      <textarea id="palette-input" data-testid="palette-input" spellcheck="false" rows="8"
+        aria-label="调色板，每行一个十六进制颜色" aria-describedby="palette-help">#1B1F3B
+#2E3A59
+#F2E9E4
+#C9ADA7
+#FF6B6B
+#4ECDC4</textarea>
+      <span id="palette-help" hidden>每行输入一个 #RRGGBB 形式的颜色。</span>
+      <div id="swatches" class="swatches" data-testid="swatches" aria-hidden="true"></div>
+    </fieldset>
+
+    <div class="grid-params">
+      <label>行数
+        <input id="rows-input" data-testid="rows-input" type="number" min="1" max="64" step="1" value="8" inputmode="numeric">
+      </label>
+      <label>列数
+        <input id="cols-input" data-testid="cols-input" type="number" min="1" max="64" step="1" value="8" inputmode="numeric">
+      </label>
+      <label>单元格尺寸 (px)
+        <input id="cell-size-input" data-testid="cell-size-input" type="number" min="1" max="64" step="1" value="16" inputmode="numeric">
+      </label>
+      <label>随机种子
+        <input id="seed-input" data-testid="seed-input" type="text" value="voxelweave" autocomplete="off">
+      </label>
+    </div>
+
+    <div class="actions">
+      <button id="weave-btn" data-testid="weave-btn" class="btn primary" type="button">织格</button>
+      <button id="export-btn" data-testid="export-btn" class="btn" type="button">导出 PNG + JSON</button>
+    </div>
+
+    <div id="error-panel" class="error-panel" data-testid="error-panel" role="alert" hidden></div>
+    <div id="status-line" class="status-line" data-testid="status-line" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="stage" aria-label="织格预览" data-testid="stage">
+    <div class="canvas-wrap">
+      <canvas id="preview-canvas" data-testid="preview-canvas" class="empty" width="1" height="1" aria-label="织格预览画布"></canvas>
+      <div id="preview-empty" class="preview-empty" data-testid="preview-empty">尚未生成织格</div>
+    </div>
+    <div id="meta" class="meta" data-testid="meta"></div>
+    <div id="legend" class="legend" data-testid="legend"></div>
+  </section>
+</main>
+
+<script>
+(function workshop(){
+  'use strict';
+
+  // ---- Constants -------------------------------------------------------
+  var MAX_GRID_SIDE = 64;      // rows / cols upper bound
+  var MAX_CELL_SIZE = 64;      // px
+  var MAX_ATLAS_SIDE = 4096;   // px, guards canvas memory
+  var MAX_CELLS = 4096;        // total cells
+  var EXPORT_PREPARE_MS = 220; // observable "export in progress" window
+  var HEX_RE = /^#[0-9a-fA-F]{6}$/;
+
+  // ---- DOM -------------------------------------------------------------
+  var $ = function(id){ return document.getElementById(id); };
+  var paletteEl = $('palette-input');
+  var rowsEl    = $('rows-input');
+  var colsEl    = $('cols-input');
+  var cellEl    = $('cell-size-input');
+  var seedEl    = $('seed-input');
+  var weaveBtn  = $('weave-btn');
+  var exportBtn = $('export-btn');
+  var errorPanel= $('error-panel');
+  var statusLine= $('status-line');
+  var canvas    = $('preview-canvas');
+  var emptyNote = $('preview-empty');
+  var metaEl    = $('meta');
+  var legendEl  = $('legend');
+  var swatchesEl= $('swatches');
+  var bootStatus= $('boot-status');
+
+  if (!paletteEl || !canvas) return; // defensive: injection failed
+
+  // ---- State -----------------------------------------------------------
+  // Single source of truth. Preview and export both read from here, so they
+  // can never disagree about what is on screen.
+  var state = {
+    rows: 0, cols: 0, cellSize: 0, seed: '',
+    palette: [],          // normalized uppercase hex strings
+    grid: [],             // flat row-major palette indices
+    gridValid: false,
+    errors: [],
+    rev: 0,               // bumped on every committed change
+    exportToken: 0,
+    exporting: false
+  };
+
+  // ---- Palette parsing -------------------------------------------------
+  // Returns normalized colors plus per-line validation errors. Line numbers
+  // are 1-based and reflect the physical lines the user sees.
+  function parsePalette(text){
+    var lines = String(text == null ? '' : text).split(/\r?\n/);
+    var colors = [];
+    var errors = [];
+    for (var i = 0; i < lines.length; i++){
+      var raw = lines[i];
+      var token = raw.trim();
+      if (token === '') continue; // blank lines are allowed and skipped
+      if (!HEX_RE.test(token)){
+        errors.push({
+          line: i + 1,
+          value: raw,
+          message: '第 ' + (i + 1) + ' 行的颜色「' + token + '」不合法，应为 #RRGGBB 格式。'
+        });
+        continue;
+      }
+      colors.push(token.toUpperCase());
+    }
+    return { colors: colors, errors: errors };
+  }
+
+  // ---- Deterministic PRNG ---------------------------------------------
+  // FNV-1a string hash -> mulberry32. Same seed string always yields the
+  // same stream, so repeated weaves are pixel-identical.
+  function hashSeed(str){
+    var h = 0x811c9dc5 >>> 0;
+    for (var i = 0; i < str.length; i++){
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+  }
+  function mulberry32(seed){
+    var a = seed >>> 0;
+    return function(){
+      a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function generateGrid(rows, cols, paletteLen, seed){
+    var rand = mulberry32(hashSeed(seed));
+    var grid = new Array(rows * cols);
+    for (var i = 0; i < grid.length; i++){
+      grid[i] = Math.floor(rand() * paletteLen);
+    }
+    return grid;
+  }
+
+  // ---- Parameter validation -------------------------------------------
+  function readInt(el){
+    var v = String(el.value).trim();
+    if (v === '') return { ok: false, empty: true, value: NaN };
+    var n = Number(v);
+    return { ok: Number.isInteger(n), empty: false, value: n };
+  }
+  function validateParams(){
+    var errors = [];
+    var rows = readInt(rowsEl), cols = readInt(colsEl), cell = readInt(cellEl);
+
+    function check(name, r, max){
+      if (r.empty){ errors.push({ message: name + '不能为空。' }); return false; }
+      if (!r.ok){ errors.push({ message: name + '必须是整数。' }); return false; }
+      if (r.value < 1 || r.value > max){
+        errors.push({ message: name + '需在 1 到 ' + max + ' 之间。' }); return false;
+      }
+      return true;
+    }
+
+    var rowsOk = check('行数', rows, MAX_GRID_SIDE);
+    var colsOk = check('列数', cols, MAX_GRID_SIDE);
+    var cellOk = check('单元格尺寸', cell, MAX_CELL_SIZE);
+
+    if (rowsOk && cellOk && rows.value * cell.value > MAX_ATLAS_SIDE){
+      errors.push({ message: '图集高度（行数 × 单元格尺寸）不能超过 ' + MAX_ATLAS_SIDE + 'px。' });
+      rowsOk = false;
+    }
+    if (colsOk && cellOk && cols.value * cell.value > MAX_ATLAS_SIDE){
+      errors.push({ message: '图集宽度（列数 × 单元格尺寸）不能超过 ' + MAX_ATLAS_SIDE + 'px。' });
+      colsOk = false;
+    }
+    if (rowsOk && colsOk && rows.value * cols.value > MAX_CELLS){
+      errors.push({ message: '单元格总数不能超过 ' + MAX_CELLS + '（当前 ' + (rows.value * cols.value) + '）。' });
+      rowsOk = colsOk = false;
+    }
+
+    return {
+      ok: rowsOk && colsOk && cellOk,
+      rows: rows.value, cols: cols.value, cellSize: cell.value,
+      errors: errors
+    };
+  }
+
+  // ---- Rendering -------------------------------------------------------
+  function drawGrid(target, snap){
+    target.width  = snap.cols * snap.cellSize;
+    target.height = snap.rows * snap.cellSize;
+    var ctx = target.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, target.width, target.height);
+    for (var r = 0; r < snap.rows; r++){
+      for (var c = 0; c < snap.cols; c++){
+        var idx = snap.grid[r * snap.cols + c];
+        ctx.fillStyle = snap.palette[idx];
+        ctx.fillRect(c * snap.cellSize, r * snap.cellSize, snap.cellSize, snap.cellSize);
+      }
+    }
+  }
+
+  function clearPreview(message){
+    canvas.width = 1; canvas.height = 1;
+    canvas.style.width = ''; canvas.style.height = '';
+    var ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, 1, 1);
+    canvas.classList.add('empty');
+    emptyNote.hidden = false;
+    emptyNote.textContent = message || '尚未生成织格';
+  }
+
+  // Upscale the preview by an integer factor so small grids stay legible while
+  // keeping pixels crisp. Never downsample below 1:1 (CSS max-width handles big
+  // atlases).
+  function fitPreview(){
+    if (!state.gridValid){ canvas.style.width = ''; canvas.style.height = ''; return; }
+    var wrap = canvas.parentElement;
+    var availW = Math.max(0, wrap.clientWidth - 36);
+    var availH = Math.max(0, Math.round(window.innerHeight * 0.62));
+    var nw = canvas.width, nh = canvas.height;
+    if (!nw || !nh) return;
+    var scale = Math.min(availW / nw, availH / nh);
+    scale = Math.max(1, Math.floor(scale));
+    canvas.style.width = (nw * scale) + 'px';
+    canvas.style.height = (nh * scale) + 'px';
+  }
+
+  function renderSwatches(){
+    var parsed = parsePalette(paletteEl.value);
+    var frag = document.createDocumentFragment();
+    parsed.colors.forEach(function(hex, i){
+      var sp = document.createElement('span');
+      sp.className = 'swatch';
+      sp.title = '索引 ' + i + ' · ' + hex;
+      var dot = document.createElement('i'); dot.style.background = hex;
+      var b = document.createElement('b'); b.textContent = '#' + i;
+      var t = document.createElement('span'); t.textContent = hex;
+      sp.appendChild(dot); sp.appendChild(b); sp.appendChild(t);
+      frag.appendChild(sp);
+    });
+    swatchesEl.textContent = '';
+    swatchesEl.appendChild(frag);
+  }
+
+  function renderMeta(){
+    if (!state.gridValid){
+      metaEl.textContent = '';
+      legendEl.textContent = '';
+      return;
+    }
+    var w = state.cols * state.cellSize, h = state.rows * state.cellSize;
+    metaEl.innerHTML =
+      '<span>格数 <b>' + state.cols + ' × ' + state.rows + '</b></span>' +
+      '<span>单元格 <b>' + state.cellSize + 'px</b></span>' +
+      '<span>图集 <b>' + w + ' × ' + h + ' px</b></span>' +
+      '<span>种子 <b>“' + escapeHtml(state.seed || '(空)') + '”</b></span>' +
+      '<span>颜色 <b>' + state.palette.length + '</b> 种</span>' +
+      '<span>单元格 <b>' + (state.rows * state.cols) + '</b> 个</span>';
+
+    var counts = new Array(state.palette.length).fill(0);
+    state.grid.forEach(function(idx){ counts[idx]++; });
+    var frag = document.createDocumentFragment();
+    state.palette.forEach(function(hex, i){
+      var item = document.createElement('div');
+      item.className = 'item';
+      var sw = document.createElement('i'); sw.style.background = hex;
+      var lab = document.createElement('span');
+      lab.innerHTML = '<b>#' + i + '</b> ' + hex + ' · ' + counts[i] + ' 格';
+      item.appendChild(sw); item.appendChild(lab);
+      frag.appendChild(item);
+    });
+    legendEl.textContent = '';
+    legendEl.appendChild(frag);
+  }
+
+  function escapeHtml(s){
+    return String(s).replace(/[&<>"']/g, function(ch){
+      return ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch];
+    });
+  }
+
+  // ---- Messaging -------------------------------------------------------
+  function setStatus(text, kind){
+    statusLine.textContent = text || '';
+    statusLine.className = 'status-line' + (kind ? ' ' + kind : '');
+  }
+  function renderErrors(errors){
+    if (!errors.length){ errorPanel.hidden = true; errorPanel.textContent = ''; return; }
+    errorPanel.hidden = false;
+    var html = '<div class="title">无法生成织格</div><ul>';
+    errors.forEach(function(e){ html += '<li>' + escapeHtml(e.message) + '</li>'; });
+    html += '</ul>';
+    errorPanel.innerHTML = html;
+  }
+
+  // ---- Commit: the only place that changes the woven state -------------
+  // Any palette/parameter mutation flows through here and bumps `rev`, so an
+  // in-flight export is invalidated the moment inputs change.
+  function commit(){
+    state.rev++;
+
+    var parsed = parsePalette(paletteEl.value);
+    var params = validateParams();
+    var errors = [];
+
+    if (parsed.errors.length){
+      errors = errors.concat(parsed.errors);
+    } else if (parsed.colors.length === 0){
+      errors.push({ message: '调色板为空：请至少输入一个 #RRGGBB 颜色。' });
+    }
+    errors = errors.concat(params.errors);
+
+    var paletteOk = parsed.errors.length === 0 && parsed.colors.length > 0;
+    var valid = paletteOk && params.ok;
+
+    state.rows = params.ok ? params.rows : 0;
+    state.cols = params.ok ? params.cols : 0;
+    state.cellSize = params.ok ? params.cellSize : 0;
+    state.seed = seedEl.value.trim();
+    state.palette = paletteOk ? parsed.colors : [];
+    state.errors = errors;
+
+    if (!valid){
+      state.gridValid = false;
+      state.grid = [];
+      clearPreview(errors.length ? '参数或调色板有误，未生成织格' : '尚未生成织格');
+      renderErrors(errors);
+      renderMeta();
+      renderSwatches();
+      setStatus('未生成织格，请根据上方提示修正输入。', 'err');
+      return false;
+    }
+
+    state.grid = generateGrid(state.rows, state.cols, state.palette.length, state.seed);
+    state.gridValid = true;
+
+    drawGrid(canvas, state);
+    canvas.classList.remove('empty');
+    emptyNote.hidden = true;
+    fitPreview();
+
+    renderErrors([]);
+    renderMeta();
+    renderSwatches();
+    setStatus('已生成织格 · ' + state.cols + '×' + state.rows + ' · 种子 “' + (state.seed || '(空)') + '”', 'ok');
+    return true;
+  }
+
+  // ---- Snapshot & manifest --------------------------------------------
+  function snapshot(){
+    return {
+      rows: state.rows, cols: state.cols, cellSize: state.cellSize,
+      seed: state.seed, palette: state.palette.slice(), grid: state.grid.slice(),
+      rev: state.rev
+    };
+  }
+
+  function fileNameFor(snap){
+    var slug = (snap.seed || 'seed').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'seed';
+    if (slug.length > 40) slug = slug.slice(0, 40);
+    return 'voxelweave_' + snap.cols + 'x' + snap.rows + '_c' + snap.cellSize + '_s' + slug;
+  }
+
+  function buildManifest(snap, pngName){
+    var cols = snap.cols, rows = snap.rows;
+    var paletteToCells = snap.palette.map(function(color, index){
+      return { index: index, color: color, cells: [] };
+    });
+    var grid2d = [];
+    for (var r = 0; r < rows; r++){
+      var row = [];
+      for (var c = 0; c < cols; c++){
+        var idx = snap.grid[r * cols + c];
+        row.push(idx);
+        paletteToCells[idx].cells.push([c, r]); // [col, row]
+      }
+      grid2d.push(row);
+    }
+    return {
+      tool: 'VoxelWeave Studio',
+      schemaVersion: 1,
+      rows: rows,
+      cols: cols,
+      cellSize: snap.cellSize,
+      seed: snap.seed,
+      image: {
+        width: cols * snap.cellSize,
+        height: rows * snap.cellSize,
+        format: 'image/png',
+        filename: pngName
+      },
+      palette: snap.palette.slice(),
+      paletteCount: snap.palette.length,
+      cellOrder: 'row-major',
+      cells: snap.grid.slice(),          // flat row-major grid -> palette index
+      grid: grid2d,                      // 2D grid -> palette index
+      paletteToCells: paletteToCells     // palette index -> [[col,row], ...]
+    };
+  }
+
+  function triggerDownload(blob, filename){
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 15000);
+  }
+
+  // Synchronous PNG encode. Canvas fills are same-origin, so toDataURL always
+  // succeeds; building the Blob by hand avoids an out-of-band encoder thread,
+  // which keeps export ordering deterministic relative to UI mutations.
+  function canvasToPngBlob(src){
+    var dataUrl = src.toDataURL('image/png');
+    var comma = dataUrl.indexOf(',');
+    var bin = atob(dataUrl.slice(comma + 1));
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: 'image/png' });
+  }
+
+  function setExportingUI(on){
+    state.exporting = on;
+    if (on){
+      document.body.setAttribute('data-exporting', 'true');
+      exportBtn.classList.add('busy');
+    } else {
+      document.body.removeAttribute('data-exporting');
+      exportBtn.classList.remove('busy');
+    }
+  }
+
+  // ---- Export ----------------------------------------------------------
+  // Captures an immutable snapshot, then yields. If ANY parameter/palette
+  // change or re-weave happened meanwhile (`rev` moved) or a newer export
+  // started (`exportToken` moved), the export is cancelled before download.
+  function exportAtlas(opts){
+    opts = opts || {};
+    var doDownload = opts.download !== false;
+
+    if (!state.gridValid){
+      setStatus('无法导出：当前没有有效的织格，请先修正输入。', 'err');
+      return Promise.resolve({ ok: false, cancelled: false, reason: 'invalid', manifest: null });
+    }
+
+    var token = ++state.exportToken;
+    var snap = snapshot();
+    var baseName = fileNameFor(snap);
+    var pngName = baseName + '.png';
+    var jsonName = baseName + '.json';
+
+    setExportingUI(true);
+    setStatus('正在导出…（修改参数或再次织格会取消本次导出）', 'warn');
+
+    function stale(){ return token !== state.exportToken || snap.rev !== state.rev; }
+    function cancel(){
+      if (token === state.exportToken){ setExportingUI(false); }
+      setStatus('导出已取消：参数或调色板已变更，请基于当前预览重新导出。', 'warn');
+      return { ok: false, cancelled: true, reason: 'stale', manifest: null };
+    }
+
+    return new Promise(function(resolve){
+      setTimeout(function(){
+        if (stale()){ resolve(cancel()); return; }
+
+        var render = document.createElement('canvas');
+        drawGrid(render, snap);
+
+        var finish = function(blob){
+          if (stale()){ resolve(cancel()); return; }
+          if (!blob){
+            setExportingUI(false);
+            setStatus('导出失败：浏览器无法生成 PNG 数据。', 'err');
+            resolve({ ok: false, cancelled: false, reason: 'encode', manifest: null });
+            return;
+          }
+          var manifest = buildManifest(snap, pngName);
+          var jsonBlob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+
+          if (doDownload){
+            triggerDownload(blob, pngName);
+            triggerDownload(jsonBlob, jsonName);
+          }
+
+          setExportingUI(false);
+          setStatus('已导出 ' + pngName + ' 与 ' + jsonName + '（' + manifest.paletteCount + ' 色，' +
+            manifest.cols + '×' + manifest.rows + '，种子 “' + (manifest.seed || '(空)') + '”）', 'ok');
+          resolve({
+            ok: true, cancelled: false, manifest: manifest,
+            pngBlob: blob, jsonBlob: jsonBlob, pngName: pngName, jsonName: jsonName
+          });
+        };
+
+        try { finish(canvasToPngBlob(render)); }
+        catch (e){ finish(null); }
+      }, EXPORT_PREPARE_MS);
+    });
+  }
+
+  // ---- Wiring ----------------------------------------------------------
+  var dirtyScheduled = false;
+  function onChange(){
+    if (dirtyScheduled) return;
+    dirtyScheduled = true;
+    Promise.resolve().then(function(){
+      dirtyScheduled = false;
+      commit();
+    });
+  }
+
+  paletteEl.addEventListener('input', onChange);
+  rowsEl.addEventListener('input', onChange);
+  colsEl.addEventListener('input', onChange);
+  cellEl.addEventListener('input', onChange);
+  seedEl.addEventListener('input', onChange);
+  [rowsEl, colsEl, cellEl, seedEl].forEach(function(el){
+    el.addEventListener('change', onChange);
+  });
+
+  window.addEventListener('resize', fitPreview);
+
+  weaveBtn.addEventListener('click', function(){
+    commit();
+    if (!state.gridValid){
+      setStatus('织格失败，请根据上方提示修正输入。', 'err');
+      return;
+    }
+    setStatus('已按种子 “' + (state.seed || '(空)') + '” 重新织格，结果可复现。', 'ok');
+  });
+
+  exportBtn.addEventListener('click', function(){ exportAtlas({ download: true }); });
+
+  // ---- Public API (also used by automated checks) ----------------------
+  window.VoxelWeave = {
+    parsePalette: parsePalette,
+    hashSeed: hashSeed,
+    generateGrid: generateGrid,
+    weave: function(){ commit(); return state.gridValid; },
+    exportAtlas: exportAtlas,
+    getState: function(){
+      return {
+        rows: state.rows, cols: state.cols, cellSize: state.cellSize, seed: state.seed,
+        palette: state.palette.slice(), grid: state.grid.slice(),
+        gridValid: state.gridValid, errors: state.errors.slice(),
+        rev: state.rev, exporting: state.exporting
+      };
+    },
+    getManifest: function(){
+      if (!state.gridValid) return null;
+      var snap = snapshot();
+      return buildManifest(snap, fileNameFor(snap) + '.png');
+    },
+    // Deterministic canvas digest for the current preview (tests can compare).
+    previewDigest: function(){
+      if (!state.gridValid) return null;
+      return canvas.toDataURL('image/png');
+    }
+  };
+
+  // ---- Boot ------------------------------------------------------------
+  bootStatus.textContent = '工作台已就绪';
+  bootStatus.classList.add('ready');
+  bootStatus.setAttribute('data-ready', 'true');
+  commit();
+})();
+</script>
+</body>
+</html>

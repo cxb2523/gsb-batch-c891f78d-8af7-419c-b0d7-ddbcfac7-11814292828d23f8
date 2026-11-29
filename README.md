@@ -134,6 +134,45 @@ For teams that prefer automated pipelines, the generation core can be invoked fr
 
 ---
 
+## 🧵 Workshop Flow (Implemented)
+
+The entry page (`index.html`) is a loader: it carries the workshop document as
+XOR-obfuscated base64 chunks, decodes them on load, and injects the real
+workshop into the document. The readable source lives in
+[`src/workshop.html`](src/workshop.html); rebuild the loader with
+`node tools/build-entry.js`.
+
+Once injected, the left panel drives the whole flow:
+
+1. **Palette** — one `#RRGGBB` per line (blank lines are skipped). A live
+   swatch list mirrors what was parsed.
+2. **Rows / Columns / Cell Size / Seed** — grid parameters. The preview
+   updates on every committed change, not only on *Weave*.
+3. **织格 (Weave)** — deterministically assigns palette colors to cells using a
+   seeded FNV-1a → mulberry32 stream. The same seed + parameters always yield a
+   pixel-identical atlas.
+4. **导出 PNG + JSON (Export)** — downloads the atlas PNG plus a manifest
+   recording `rows`, `cols`, `cellSize`, `seed`, the palette, the flat and 2D
+   grids, and a `paletteToCells` map of palette index → `[[col, row], …]`.
+
+Guarantees enforced by the implementation:
+
+- **Preview/export never diverge.** Both read from one committed state object;
+  every input change bumps a revision counter.
+- **Mid-export changes cancel the export.** Export captures an immutable
+  snapshot and re-checks the revision (and an export token) before any download
+  fires, so a file can never reflect stale parameters. Re-weaving or editing a
+  field during the export window aborts it with a readable notice.
+- **Invalid input generates nothing.** An empty palette, malformed colors
+  (reported with exact line numbers), or out-of-range parameters suppress the
+  grid and show a panel-level message instead of painting a misleading preview.
+
+You can verify the flow headlessly: `testharness/harness.html` (served over
+HTTP) runs the acceptance scenarios — valid weave/export, empty palette,
+invalid colors, mid-export mutation, and same-seed determinism.
+
+---
+
 ## 🗺️ Roadmap Highlights
 
 - **Vector Tile Export** — crisp scalable variants for UI overlays.
