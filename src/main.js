@@ -1,5 +1,7 @@
 import {createHuman, nearestSurface} from './scene/human-model.js';
 import {associations, createEffects} from './scene/effects.js';
+import {createShichenController, createShichenWatcher} from './scene/shichen.js';
+import {createCompassPedestal} from './scene/compass.js';
 import {channels, catalog} from './data/catalog.js';
 import {initialPoints, extraPoints} from './data/points.js';
 import * as T from 'three';
@@ -96,7 +98,8 @@ let selected = 12, region = '全部', query = '', channelFilter = '全部', scop
 // Keep default 百会/迎香 or 合谷? Let's check index 12 -> 合谷, index 3 -> 迎香. Let's default to 合谷 (id of LI4) so user immediately sees glowing curves + light needle!
 selected = data.find(p => p.code === 'LI4')?.id ?? 3;
 
-let scene, camera, renderer, controls, humanMesh, wireMesh, compassMesh, haloRingMesh, ambientParticles;
+let scene, camera, renderer, controls, humanMesh, wireMesh, haloRingMesh, ambientParticles;
+let compassPedestal = null;
 let markers = [], meridianSegments = [], activeQiParticles = [], body = [], auto = false;
 let reticleGroup, innerReticle, outerReticle, needleGroup;
 let flyAnim = null;
@@ -114,35 +117,25 @@ const skinUniforms = {
   uXrayFade: {value: 0.0}
 };
 
-// 计算当前时辰当令经脉
-function getCurrentShichenMeridian() {
-  const h = new Date().getHours();
-  const order = [
-    ['足少阳胆经', '子时'],
-    ['足厥阴肝经', '丑时'],
-    ['手太阴肺经', '寅时'],
-    ['手阳明大肠经', '卯时'],
-    ['足阳明胃经', '辰时'],
-    ['足太阴脾经', '巳时'],
-    ['手少阴心经', '午时'],
-    ['手太阳小肠经', '未时'],
-    ['足太阳膀胱经', '申时'],
-    ['足少阴肾经', '酉时'],
-    ['手厥阴心包经', '戌时'],
-    ['手少阳三焦经', '亥时']
-  ];
-  const idx = Math.floor(((h + 1) % 24) / 2);
-  return {meridian: order[idx][0], shichen: order[idx][1], branchIdx: idx};
-}
-
-const activeShichen = getCurrentShichenMeridian();
-if ($('#shichenText')) {
-  $('#shichenText').textContent = `${activeShichen.shichen}当令 · ${activeShichen.meridian}`;
-  $('#shichenBtn').onclick = () => {
-    setChannelFilter(activeShichen.meridian);
-    const first = data.find(p => p.meridian === activeShichen.meridian && p.modeled);
+// 子午流注：单一可刷新来源。胶囊文本、罗盘高亮扇区、点击跳转与首个 3D 穴位
+// 选中全部派生自同一次 refresh 的快照，不再各自读取系统时间。
+const shichenController = createShichenController({
+  setChannelFilter: (meridian, source) => setChannelFilter(meridian, source),
+  selectFirstModeled: meridian => {
+    const first = data.find(p => p.meridian === meridian && p.modeled);
     if (first) select(first.id, true);
-  };
+    return !!first;
+  },
+  compass: {setActiveBranch: idx => compassPedestal?.setActiveBranch(idx)},
+  onView: view => {
+    if ($('#shichenText')) $('#shichenText').textContent = view.capsuleText;
+  }
+});
+shichenController.refresh();
+if ($('#shichenBtn')) $('#shichenBtn').onclick = () => shichenController.followCurrent();
+
+function applyShichen({reselect = false} = {}) {
+  return reselect ? shichenController.followCurrent() : shichenController.refreshIfFollowing();
 }
 
 const normalize = s =>
@@ -182,8 +175,10 @@ function syncMeridianPills() {
   }
 }
 
-function setChannelFilter(val) {
+// 用户手动切换经脉筛选时，通知控制器退出「跟随当令」；当令刷新走 source='shichen'。
+function setChannelFilter(val, source = 'user') {
   channelFilter = val;
+  if (source !== 'shichen') shichenController.noteManualFilter();
   syncMeridianPills();
   list();
 }
@@ -378,6 +373,8 @@ $('#clear').onclick = () => {
   region = '全部';
   query = '';
   channelFilter = '全部';
+  // 用户主动重置筛选，退出当令跟随时辰，避免下一次边界刷新又覆盖回来。
+  shichenController.noteManualFilter();
   $('#search').value = '';
   $('#regions').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.textContent === '全部'));
   list();
@@ -540,111 +537,6 @@ function createStudioEnvironment(renderer) {
   const tex = pmrem.fromEquirectangular(equirect).texture;
   equirect.dispose();
   pmrem.dispose();
-  return tex;
-}
-
-// 绘制东方太极子午流注罗盘底座纹理（含当前时辰金光高亮扇区）
-function createCompassPedestalTexture(activeBranchIdx) {
-  const c = document.createElement('canvas');
-  c.width = c.height = 1024;
-  const ctx = c.getContext('2d');
-  if (!ctx) return null;
-  const cx = 512, cy = 512;
-
-  const bg = ctx.createRadialGradient(cx, cy, 12, cx, cy, 504);
-  bg.addColorStop(0, 'rgba(110, 242, 222, 0.22)');
-  bg.addColorStop(0.38, 'rgba(28, 78, 88, 0.14)');
-  bg.addColorStop(0.84, 'rgba(10, 26, 36, 0.04)');
-  bg.addColorStop(1, 'rgba(4, 10, 16, 0)');
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, 1024, 1024);
-
-  // 高亮当前当令时辰扇区
-  if (activeBranchIdx >= 0) {
-    const startAng = (activeBranchIdx * Math.PI * 2) / 12 - Math.PI / 2 - Math.PI / 12;
-    const endAng = startAng + Math.PI / 6;
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.arc(cx, cy, 466, startAng, endAng);
-    ctx.closePath();
-    const sg = ctx.createRadialGradient(cx, cy, 140, cx, cy, 466);
-    sg.addColorStop(0, 'rgba(245, 204, 126, 0.04)');
-    sg.addColorStop(0.65, 'rgba(245, 204, 126, 0.18)');
-    sg.addColorStop(1, 'rgba(245, 204, 126, 0.06)');
-    ctx.fillStyle = sg;
-    ctx.fill();
-    ctx.restore();
-  }
-
-  const rings = [
-    [474, 'rgba(110, 242, 222, 0.36)', 2],
-    [454, 'rgba(245, 204, 126, 0.28)', 1.2],
-    [372, 'rgba(110, 242, 222, 0.26)', 1.5],
-    [296, 'rgba(110, 242, 222, 0.18)', 1],
-    [210, 'rgba(245, 204, 126, 0.26)', 1.5],
-    [136, 'rgba(110, 242, 222, 0.3)', 1.2]
-  ];
-  for (const [r, stroke, lw] of rings) {
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = lw;
-    ctx.stroke();
-  }
-
-  // 72 刻度线
-  for (let i = 0; i < 72; i++) {
-    const ang = (i * Math.PI * 2) / 72;
-    const major = i % 6 === 0;
-    const r1 = major ? 450 : 460;
-    const r2 = 474;
-    ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
-    ctx.lineTo(cx + Math.cos(ang) * r2, cy + Math.sin(ang) * r2);
-    ctx.strokeStyle = major ? 'rgba(245, 204, 126, 0.65)' : 'rgba(110, 242, 222, 0.22)';
-    ctx.lineWidth = major ? 2 : 1;
-    ctx.stroke();
-  }
-
-  // 十二地支与十二正经刻度文字
-  const branches = [
-    '子 · 胆', '丑 · 肝', '寅 · 肺', '卯 · 大肠',
-    '辰 · 胃', '巳 · 脾', '午 · 心', '未 · 小肠',
-    '申 · 膀胱', '酉 · 肾', '戌 · 心包', '亥 · 三焦'
-  ];
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  branches.forEach((label, idx) => {
-    const ang = (idx * Math.PI * 2) / 12 - Math.PI / 2;
-    const isNow = idx === activeBranchIdx;
-    ctx.save();
-    ctx.translate(cx + Math.cos(ang) * 412, cy + Math.sin(ang) * 412);
-    ctx.rotate(ang + Math.PI / 2);
-    ctx.font = `${isNow ? '700 24px' : '600 21px'} "Songti SC", "Noto Serif SC", serif`;
-    ctx.fillStyle = isNow ? 'rgba(255, 228, 168, 0.96)' : 'rgba(205, 240, 236, 0.56)';
-    ctx.fillText(label, 0, 0);
-    ctx.restore();
-
-    const lineAng = ang + Math.PI / 12;
-    ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(lineAng) * 210, cy + Math.sin(lineAng) * 210);
-    ctx.lineTo(cx + Math.cos(lineAng) * 454, cy + Math.sin(lineAng) * 454);
-    ctx.strokeStyle = 'rgba(110, 242, 222, 0.13)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  });
-
-  // 中心太极阴阳弧纹装饰
-  ctx.strokeStyle = 'rgba(245, 204, 126, 0.22)';
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.arc(cx, cy - 34, 34, -Math.PI / 2, Math.PI / 2);
-  ctx.arc(cx, cy + 34, 34, -Math.PI / 2, Math.PI / 2, true);
-  ctx.stroke();
-
-  const tex = new T.CanvasTexture(c);
-  tex.colorSpace = T.SRGBColorSpace;
   return tex;
 }
 
@@ -896,22 +788,8 @@ try {
     scene.add(groundShadow);
   }
 
-  // 太极子午流注罗盘坛
-  const compassTex = createCompassPedestalTexture(activeShichen.branchIdx);
-  if (compassTex) {
-    compassMesh = new T.Mesh(
-      new T.PlaneGeometry(4.8, 4.8),
-      new T.MeshBasicMaterial({
-        map: compassTex,
-        transparent: true,
-        depthWrite: false,
-        blending: T.AdditiveBlending
-      })
-    );
-    compassMesh.rotation.x = -Math.PI / 2;
-    compassMesh.position.y = 0.12;
-    scene.add(compassMesh);
-  }
+  // 太极子午流注罗盘坛：由同一当令快照驱动，替换时释放旧纹理/材质/几何
+  compassPedestal = createCompassPedestal(scene, shichenController.view.highlightBranch);
 
   const ring = new T.Mesh(
     new T.TorusGeometry(1.48, 0.008, 10, 128),
@@ -1250,7 +1128,8 @@ try {
     controls.autoRotateSpeed = 0.65;
     controls.update();
 
-    if (compassMesh) compassMesh.rotation.z = time * 0.000055;
+    // 始终读取罗盘当前网格，刷新替换后旋转仍作用在活跃纹理上。
+    if (compassPedestal?.mesh) compassPedestal.mesh.rotation.z = time * 0.000055;
     if (haloRingMesh) haloRingMesh.rotation.z = -time * 0.00012;
     if (ambientParticles) ambientParticles.rotation.y = -time * 0.00007;
 
@@ -1458,3 +1337,20 @@ if (immersiveButton) {
     }
   });
 }
+
+// 子午流注自动刷新：跨时辰边界按时刷新；页面长时间挂起后恢复（visibility /
+// focus / pageshow）立刻补一次。定时器只在 startShichenAutoRefresh 内创建一次，
+// 事件监听也只绑定一次；重复触发同一时辰不会重建纹理。
+function startShichenAutoRefresh() {
+  const watcher = createShichenWatcher({onRefresh: () => applyShichen()});
+  watcher.start();
+  const refreshOnResume = () => applyShichen();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshOnResume();
+  });
+  window.addEventListener('focus', refreshOnResume);
+  window.addEventListener('pageshow', refreshOnResume);
+  return watcher;
+}
+startShichenAutoRefresh();
+

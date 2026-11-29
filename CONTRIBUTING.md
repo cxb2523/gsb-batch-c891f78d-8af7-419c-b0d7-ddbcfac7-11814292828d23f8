@@ -40,6 +40,7 @@ npm test        # 运行 node:test 数据集与三维投影单元测试
 | `src/data/points.js` | 152 个三维空间穴位坐标、体表标志描述与特写视角 |
 | `src/styles/main.css` | 东方墨青鎏金主题样式、SVG 引线与多端响应式适配 |
 | `tests/atlas.test.mjs` | 基于 `node:test` 的经穴目录、坐标边界与网格投射单元测试 |
+| `tests/shichen.test.mjs` | 子午流注：可注入时钟验证时辰↔经脉映射（含 23:00 / 01:00 边界）、胶囊/罗盘/点击目标一致性、手动筛选不被覆盖与罗盘纹理/几何释放 |
 
 ---
 
