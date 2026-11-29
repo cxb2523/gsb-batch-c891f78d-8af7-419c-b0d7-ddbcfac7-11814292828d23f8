@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Neovid invalid-import rejection test</title>
+<style>
+  body { font-family: monospace; margin: 16px; }
+  .pass { color: #0a7d23; }
+  .fail { color: #b00020; font-weight: bold; }
+  #summary { font-size: 16px; font-weight: bold; margin: 12px 0; }
+</style>
+</head>
+<body>
+<h2>Neovid invalid-import rejection</h2>
+<div id="summary">running...</div>
+<pre id="log"></pre>
+
+<div id="fixtures" style="position:absolute; left:-10000px; top:0; width:800px;">
+  <form id="video-form">
+    <select id="video-load-type"><option value="url">URL</option></select>
+    <input type="url" id="video-url">
+    <input type="file" id="video-file" accept="video/*">
+    <select id="subtitle-load-type"><option value="url">URL</option></select>
+    <input type="url" id="subtitle-url">
+    <input type="file" id="subtitle-file" accept=".vtt,.srt">
+    <button type="submit" id="play-button"></button>
+    <button type="button" id="watch-later-button"></button>
+    <button type="button" id="resume-button"></button>
+    <button type="button" id="download-video-button"></button>
+    <button type="button" id="download-subtitle-button"></button>
+  </form>
+  <video id="video-player" controls preload="auto"></video>
+  <button id="skip-button"></button>
+  <p id="watch-time"></p>
+  <button id="reset-watch-time-button"></button>
+  <button id="export-button" type="button"></button>
+  <button id="import-button" type="button"></button>
+  <button id="remove-all-button" type="button"></button>
+  <input id="recent-file" type="file" accept="application/json">
+  <div id="recent-notice"></div>
+  <ul id="recent-items"></ul>
+  <button id="install-button"></button>
+  <button id="close-install"></button>
+  <div id="install-banner"></div>
+</div>
+
+<script>
+window.swalCalls = [];
+window.Swal = {
+  fire(opts) {
+    window.swalCalls.push(opts && opts.text ? opts.text : JSON.stringify(opts || {}));
+    return Promise.resolve({ isConfirmed: true, isDismissed: false, value: "" });
+  }
+};
+Object.defineProperty(navigator, "serviceWorker", {
+  configurable: true,
+  value: { register: () => new Promise(() => {}) }
+});
+</script>
+<script src="../script.js"></script>
+
+<script>
+const log = document.getElementById("log");
+const summary = document.getElementById("summary");
+let passed = 0, failed = 0;
+function assert(condition, message) {
+  if (condition) { passed += 1; log.textContent += "  PASS: " + message + "\n"; }
+  else { failed += 1; log.textContent += "  FAIL: " + message + "\n"; }
+}
+function wait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function waitUntil(predicate, timeoutMs = 5000, stepMs = 25) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await wait(stepMs);
+  }
+  return predicate();
+}
+
+// One bad-import case per page load: after handling a file the application
+// resets the input (input.value = ""), so a second programmatic selection in
+// the same page is a test-only artifact; real users pick files via the dialog.
+const BAD_KIND = new URLSearchParams(location.search).get("kind") || "syntax";
+
+window.addEventListener("DOMContentLoaded", async () => {
+  try {
+    const original = [
+      { title: "keep.mp4", video: "https://example.com/keep.mp4", videoType: "url",
+        subtitle: "", subtitleType: "url", progress: 42 }
+    ];
+    localStorage.setItem(CONFIG.STORAGE_KEYS.RECENT, JSON.stringify(original));
+    renderRecent();
+
+    let payload;
+    if (BAD_KIND === "schema") {
+      payload = JSON.stringify([{ title: 1 }]);
+    } else {
+      payload = "not-json";
+    }
+    const badFile = new File([payload], "bad.json", { type: "application/json" });
+    const dt = new DataTransfer();
+    dt.items.add(badFile);
+    DOM.recentFile.files = dt.files;
+    await wait(50);
+    DOM.recentFile.dispatchEvent(new Event("change"));
+    await waitUntil(() => window.swalCalls.includes(CONFIG.MESSAGES.IMPORT_ERROR));
+
+    assert(
+      window.swalCalls.includes(CONFIG.MESSAGES.IMPORT_ERROR),
+      BAD_KIND + "-invalid import file triggers IMPORT_ERROR alert"
+    );
+    assert(getRecent().length === 1, "stored list untouched after failed import");
+    assert(
+      JSON.stringify(getRecent()) === JSON.stringify(original),
+      "existing entry preserved byte-for-byte after failed import"
+    );
+    assert(
+      getRecent()[0].progress === 42,
+      "preserved entry keeps its original progress"
+    );
+
+    summary.textContent = passed + " passed, " + failed + " failed";
+    summary.className = failed ? "fail" : "pass";
+    document.title = failed ? ("FAILED " + failed) : "ALL PASS " + passed;
+  } catch (err) {
+    failed += 1;
+    log.textContent += "\nHARNESS ERROR: " + (err && err.stack ? err.stack : String(err)) + "\n";
+    document.title = "HARNESS ERROR";
+  }
+});
+</script>
+</body>
+</html>

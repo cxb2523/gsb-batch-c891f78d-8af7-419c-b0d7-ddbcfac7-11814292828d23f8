@@ -161,7 +161,11 @@ const state = {
   currentTitle: "",
   videoLastTime: null,
   totalWatchTime: getWatchTime(),
-  accumulatedWatchTime: 0
+  accumulatedWatchTime: 0,
+  // Monotonic token identifying the latest playVideo request.
+  // Every async callback must capture it and bail out once a newer request wins.
+  playRequestId: 0,
+  playerHandlers: [],
 }
 
 function formatTime(totalSeconds) {
@@ -253,15 +257,55 @@ function truncateTitle(title, maxLength = CONFIG.LIMITS.TITLE_MAX_LENGTH) {
   return title.length > maxLength ? title.slice(0, maxLength - 3) + "..." : title;
 }
 
+function flushCurrentProgress() {
+  // Persist the position of the currently loaded video before the player
+  // is reused for another source. The entry is located by its video address,
+  // never by title, so same-named entries cannot overwrite each other.
+  if (!state.currentVideo || !DOM.player.duration) return;
+  const percent = Math.min(
+    100,
+    Math.round((DOM.player.currentTime / DOM.player.duration) * 100)
+  );
+  const recent = getRecent();
+  const idx = recent.findIndex(item => item.video === state.currentVideo);
+  if (idx !== -1) {
+    recent[idx].progress = percent;
+    setRecent(recent);
+  }
+}
+
+function clearPlayerHandlers() {
+  state.playerHandlers.forEach(({ type, handler }) => {
+    DOM.player.removeEventListener(type, handler);
+  });
+  state.playerHandlers = [];
+}
+
 function playVideo(video, subtitle = "", title = null, videoType = "url", subtitleType = "url") {
+  // --- Source switch, step 1: write the current video's progress back ----
+  // while state.currentVideo still points at the old source and the old
+  // duration/currentTime are still readable on the player.
+  flushCurrentProgress();
+
+  // --- Step 2: invalidate every in-flight request of the previous source -
+  state.playRequestId += 1;
+  const requestId = state.playRequestId;
+  clearPlayerHandlers();
+
+  // --- Step 3: release the local blob URLs of the previous source --------
   revokeCurrentMedia();
+
+  // --- Step 4: tear down the old player state ----------------------------
+  DOM.player.pause();
   DOM.player.innerHTML = "";
+  DOM.player.removeAttribute("src");
+  state.videoLastTime = null;
 
   const sourceElement = document.createElement("source");
   sourceElement.src = video;
   DOM.player.appendChild(sourceElement);
 
-  if(subtitle) {
+  if (subtitle) {
     const track = document.createElement("track");
     track.src = subtitle;
     track.kind = "subtitles";
@@ -272,42 +316,74 @@ function playVideo(video, subtitle = "", title = null, videoType = "url", subtit
     DOM.player.textTracks[0].mode = "showing";
   }
 
+  // --- Step 5: load the new source ---------------------------------------
   DOM.player.load();
   DOM.player.play().catch(() => {});
 
   state.currentVideo = video;
   state.currentVideoType = videoType;
-  state.currentTitle = title || (videoType==="url"? video.split("/").pop(): title);
+  state.currentTitle = title || (videoType === "url" ? video.split("/").pop() : title);
   state.currentSubtitle = subtitle;
   state.currentSubtitleType = subtitleType;
   updateDownloadButtons();
+
+  // --- Step 6: resume from the new video's own record once metadata is ---
+  // ready. Every handler captures requestId: stale callbacks from earlier
+  // requests (rapid clicks on several recent entries) must never seek or
+  // write progress onto the wrong entry.
+  const onLoadedMetadata = () => {
+    if (requestId !== state.playRequestId) return;
+    loadPlayerTime();
+  };
+  const onTimeUpdate = () => {
+    if (requestId !== state.playRequestId) return;
+    updateProgress(requestId);
+    updateWatchTime();
+    handleSkipButton();
+  };
+  const onError = () => {
+    if (requestId !== state.playRequestId) return;
+    clearPlayerHandlers();
+  };
+  DOM.player.addEventListener("loadedmetadata", onLoadedMetadata);
+  DOM.player.addEventListener("timeupdate", onTimeUpdate);
+  DOM.player.addEventListener("error", onError);
+  state.playerHandlers = [
+    { type: "loadedmetadata", handler: onLoadedMetadata },
+    { type: "timeupdate", handler: onTimeUpdate },
+    { type: "error", handler: onError },
+  ];
 }
 
 
 function saveRecent(title, video, videoType, subtitle="", subtitleType="url") {
   let recent = getRecent();
   let progress = 0;
-  const idx = recent.findIndex(item => item.title===title);
-  if(idx!==-1) {
+  // Entries are keyed by video address: two different URLs may share a
+  // title and must remain independent entries with independent progress.
+  const idx = recent.findIndex(item => item.video === video);
+  if (idx !== -1) {
     progress = recent[idx].progress;
   }
 
-  recent = recent.filter(item => !(item.title===title));
+  recent = recent.filter(item => item.video !== video);
 
   recent.unshift({title, video, videoType, subtitle, subtitleType, progress});
-  if(recent.length>CONFIG.LIMITS.RECENT_SIZE) recent = recent.slice(0,CONFIG.LIMITS.RECENT_SIZE);
+  if (recent.length > CONFIG.LIMITS.RECENT_SIZE) {
+    recent = recent.slice(0, CONFIG.LIMITS.RECENT_SIZE);
+  }
 
   setRecent(recent);
   renderRecent();
 }
 
-function removeRecent(title) {
+function removeRecent(video) {
   showConfirm(CONFIG.MESSAGES.CONFIRM_REMOVE, {
     confirmText: "Remove"
   }).then((result) => {
       if (result.isConfirmed) {
         let recent = getRecent();
-        recent = recent.filter(item => !(item.title===title));
+        recent = recent.filter(item => item.video !== video);
         setRecent(recent);
         renderRecent();
       }
@@ -324,8 +400,10 @@ function removeAllVideos() {
   });
 }
 
-function updateProgress() {
-  if(!state.currentVideo || !DOM.player.duration) return;
+function updateProgress(requestId) {
+  if (!state.currentVideo || !DOM.player.duration) return;
+  // Ignore events emitted by a source that has already been switched away from.
+  if (requestId !== undefined && requestId !== state.playRequestId) return;
   const percent = Math.min(100, Math.round((DOM.player.currentTime/DOM.player.duration)*100));
   let recent = getRecent();
   const idx = recent.findIndex(item => item.video===state.currentVideo);
@@ -343,7 +421,7 @@ function loadPlayerTime() {
   if(idx!==-1) {
     const currentTime = (recent[idx].progress / 100) * DOM.player.duration
     DOM.player.currentTime = currentTime;
-    
+
   }
 }
 
@@ -385,7 +463,7 @@ function createRecentItem(item, maxLimit) {
 
 function attachRecentEvents(item, spanTitle, spanRemove) {
   spanRemove.addEventListener("click", () => {
-    removeRecent(item.title);
+    removeRecent(item.video);
   });
 
   spanTitle.addEventListener("click", () => {
@@ -514,12 +592,11 @@ DOM.watchLaterButton.addEventListener("click", () => {
   showAlert(CONFIG.MESSAGES.WATCH_LATER_ADDED, {icon: "success"});
 });
 
-DOM.player.addEventListener("timeupdate", () => {
-  updateProgress();
-  updateWatchTime();
-  handleSkipButton();
+// timeupdate / loadedmetadata handlers are registered per playVideo call so
+// they carry the request token that filters out stale callbacks.
+window.addEventListener("pagehide", () => {
+  flushCurrentProgress();
 });
-DOM.player.addEventListener("loadedmetadata", loadPlayerTime);
 window.addEventListener("DOMContentLoaded", () => {
   DOM.watchTime.textContent = formatTime(state.totalWatchTime);
   loadFromQuery();

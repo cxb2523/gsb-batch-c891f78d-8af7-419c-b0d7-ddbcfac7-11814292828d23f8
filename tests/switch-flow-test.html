@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Neovid source-switch flow tests</title>
+<style>
+  body { font-family: monospace; margin: 16px; }
+  .pass { color: #0a7d23; }
+  .fail { color: #b00020; font-weight: bold; }
+  #summary { font-size: 16px; font-weight: bold; margin: 12px 0; }
+  pre { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h2>Neovid source-switch flow tests</h2>
+<div id="summary">running...</div>
+<pre id="log"></pre>
+
+<!-- Minimal DOM: every id that script.js looks up via getElementById.
+     Offscreen but laid out, because renderRecent() measures offsetWidth. -->
+<div id="fixtures" style="position:absolute; left:-10000px; top:0; width:800px;">
+  <form id="video-form">
+    <select id="video-load-type"><option value="url">URL</option><option value="local">Local File</option></select>
+    <input type="url" id="video-url">
+    <input type="file" id="video-file" accept="video/*">
+    <select id="subtitle-load-type"><option value="url">URL</option><option value="local">Local File</option></select>
+    <input type="url" id="subtitle-url">
+    <input type="file" id="subtitle-file" accept=".vtt,.srt">
+    <button type="submit" id="play-button"></button>
+    <button type="button" id="watch-later-button"></button>
+    <button type="button" id="resume-button"></button>
+    <button type="button" id="download-video-button"></button>
+    <button type="button" id="download-subtitle-button"></button>
+  </form>
+  <video id="video-player" controls preload="auto"></video>
+  <button id="skip-button"></button>
+  <p id="watch-time"></p>
+  <button id="reset-watch-time-button"></button>
+  <button id="export-button" type="button"></button>
+  <button id="import-button" type="button"></button>
+  <button id="remove-all-button" type="button"></button>
+  <input id="recent-file" type="file" accept="application/json">
+  <div id="recent-notice"></div>
+  <ul id="recent-items"></ul>
+  <button id="install-button"></button>
+  <button id="close-install"></button>
+  <div id="install-banner"></div>
+</div>
+
+<script>
+// ---- Stubs installed before script.js is evaluated ------------------------
+window.swalCalls = [];
+window.Swal = {
+  fire(opts) {
+    window.swalCalls.push(opts && opts.text ? opts.text : JSON.stringify(opts || {}));
+    // Confirm/prompt dialogs always accept in tests.
+    return Promise.resolve({ isConfirmed: true, isDismissed: false, value: "" });
+  }
+};
+
+// Never let the service worker registration (which 404s under file://) noise.
+Object.defineProperty(navigator, "serviceWorker", {
+  configurable: true,
+  value: { register: () => new Promise(() => {}) }
+});
+
+// Track every blob: URL created/released by the application.
+window.createdBlobs = [];
+window.revokedBlobs = [];
+window.blobOwners = {};
+const realCreateObjectURL = URL.createObjectURL.bind(URL);
+URL.createObjectURL = function (obj) {
+  const url = realCreateObjectURL(obj);
+  window.createdBlobs.push(url);
+  window.blobOwners[url] = obj;
+  return url;
+};
+URL.revokeObjectURL = function (url) {
+  window.revokedBlobs.push(url);
+};
+</script>
+
+<!-- Code under test: the real application script -->
+<script src="../script.js"></script>
+
+<script>
+// ---- Test infrastructure --------------------------------------------------
+const log = document.getElementById("log");
+const summary = document.getElementById("summary");
+let passed = 0, failed = 0;
+function assert(condition, message) {
+  if (condition) {
+    passed += 1;
+    log.textContent += "  PASS: " + message + "\n";
+  } else {
+    failed += 1;
+    log.textContent += "  FAIL: " + message + "\n";
+  }
+}
+function section(name) { log.textContent += "\n== " + name + " ==\n"; }
+function setDuration(value) {
+  Object.defineProperty(DOM.player, "duration", { configurable: true, value });
+}
+function setCurrentTime(value) {
+  Object.defineProperty(DOM.player, "currentTime", { configurable: true, writable: true, value });
+}
+function fire(type) { DOM.player.dispatchEvent(new Event(type)); }
+function findEntry(video) { return getRecent().find(item => item.video === video); }
+function wait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+// Mock media-element plumbing that normally needs a real decoded stream.
+DOM.player.load = function () {};
+DOM.player.play = function () { this.paused = false; return Promise.resolve(); };
+DOM.player.pause = function () { this.paused = true; };
+Object.defineProperty(DOM.player, "textTracks", {
+  configurable: true,
+  value: [{ mode: "" }]
+});
+Object.defineProperty(DOM.player, "ended", { configurable: true, writable: true, value: false });
+
+const URL_A = "https://example.com/videos/a/clip.mp4";
+const URL_B = "https://example.com/videos/b/clip.mp4"; // same file name as A
+const URL_C = "https://example.com/videos/other.mp4";
+
+function seedRecent(entries) {
+  localStorage.setItem(CONFIG.STORAGE_KEYS.RECENT, JSON.stringify(entries));
+  renderRecent();
+}
+
+async function runTests() {
+  localStorage.clear();
+  window.createdBlobs.length = 0;
+  window.revokedBlobs.length = 0;
+  window.swalCalls.length = 0;
+
+  section("T0: storage keys and export file name are unchanged");
+  assert(CONFIG.STORAGE_KEYS.RECENT === "recentVideos", "recent storage key is recentVideos");
+  assert(CONFIG.STORAGE_KEYS.WATCH_TIME === "watchTime", "watch time key is watchTime");
+  assert(CONFIG.STORAGE_KEYS.VOLUME === "volume", "volume key is volume");
+  assert(CONFIG.STORAGE_KEYS.MUTED === "muted", "muted key is muted");
+  assert(CONFIG.LIMITS.RECENT_SIZE === 30, "recent list cap stays at 30");
+  assert(CONFIG.FILES.EXPORT_DEFAULT_NAME === "neovid-recent.json", "export file name unchanged");
+
+  section("T1: two URL entries, same title, different addresses - progress keyed by address");
+  seedRecent([
+    { title: "clip.mp4", video: URL_A, videoType: "url", subtitle: "", subtitleType: "url", progress: 25 },
+    { title: "clip.mp4", video: URL_B, videoType: "url", subtitle: "", subtitleType: "url", progress: 60 },
+  ]);
+  assert(getRecent().length === 2, "two same-titled entries coexist before playback");
+
+  // Play A: metadata resumes at its own 25%.
+  playVideo(URL_A, "", "clip.mp4", "url", "url");
+  setDuration(100); setCurrentTime(0);
+  fire("loadedmetadata");
+  assert(DOM.player.currentTime === 25, "A resumes from its own record (25% of 100s = 25s)");
+
+  // Watch A up to 50%, then switch to B.
+  setCurrentTime(50); fire("timeupdate");
+  assert(findEntry(URL_A).progress === 50, "A progress tracked while playing");
+
+  playVideo(URL_B, "", "clip.mp4", "url", "url"); // switch: flush A, load B
+  assert(findEntry(URL_A).progress === 50, "A progress flushed by address when switching to B");
+  assert(findEntry(URL_B).progress === 60, "B record untouched by A flush");
+  setDuration(200); setCurrentTime(0);
+  fire("loadedmetadata");
+  assert(DOM.player.currentTime === 120, "B resumes from its own record (60% of 200s = 120s), not A's");
+
+  // Watch B up to 90%, then switch back to A.
+  setCurrentTime(180); fire("timeupdate");
+  playVideo(URL_A, "", "clip.mp4", "url", "url");
+  assert(findEntry(URL_B).progress === 90, "B progress flushed by address when switching back to A");
+  setDuration(100); setCurrentTime(0);
+  fire("loadedmetadata");
+  assert(DOM.player.currentTime === 50, "A resumes at 50s (its own saved 50%), B did not overwrite it");
+  assert(getRecent().length === 2, "same-titled entries still independent after switches");
+
+  section("T2: async race - only the latest request can seek or write progress");
+  localStorage.clear();
+  seedRecent([
+    { title: "a.mp4", video: URL_A, videoType: "url", subtitle: "", subtitleType: "url", progress: 10 },
+    { title: "b.mp4", video: URL_B, videoType: "url", subtitle: "", subtitleType: "url", progress: 60 },
+  ]);
+  // Rapid double click: A starts, B starts before A's metadata arrives.
+  playVideo(URL_A, "", "a.mp4", "url", "url");
+  const firstRequestId = state.playRequestId;
+  playVideo(URL_B, "", "b.mp4", "url", "url");
+  const secondRequestId = state.playRequestId;
+  assert(secondRequestId === firstRequestId + 1, "each play gets a new request token");
+  assert(state.playerHandlers.length === 3, "only the latest request keeps handlers (metadata/timeupdate/error)");
+
+  setDuration(200); setCurrentTime(0);
+  fire("loadedmetadata"); // only B's listener is still attached
+  assert(DOM.player.currentTime === 120, "latest request (B) wins: seek to B's 60% record");
+
+  // Simulate a stale callback whose captured token is older than the current one.
+  state.playRequestId = secondRequestId - 1;
+  setCurrentTime(0);
+  fire("loadedmetadata");
+  assert(DOM.player.currentTime === 0, "stale metadata callback must not move the playhead back");
+  state.playRequestId = secondRequestId;
+
+  setCurrentTime(199);
+  state.playRequestId = secondRequestId + 1; // a newer request superseded B
+  fire("timeupdate");
+  assert(findEntry(URL_B).progress === 60, "stale timeupdate must not write progress onto B");
+  state.playRequestId = secondRequestId;
+  setCurrentTime(40);
+  fire("timeupdate");
+  assert(findEntry(URL_B).progress === 20, "live timeupdate (40s/200s) writes 20% for B");
+
+  section("T3: local file switch - blob URLs released, reselect prompt, local progress");
+  localStorage.clear();
+  window.createdBlobs.length = 0;
+  window.revokedBlobs.length = 0;
+  window.swalCalls.length = 0;
+
+  // Select a local video + local subtitle through the real form flow.
+  DOM.videoLoadSelect.value = "local";
+  DOM.subtitleLoadSelect.value = "local";
+  const dtVideo = new DataTransfer();
+  dtVideo.items.add(new File([new Blob(["fake-video-bytes"])], "movie.mp4", { type: "video/mp4" }));
+  DOM.videoFile.files = dtVideo.files;
+  const dtSub = new DataTransfer();
+  dtSub.items.add(new File([new Blob(["WEBVTT"])], "movie.vtt", { type: "text/vtt" }));
+  DOM.subtitleFile.files = dtSub.files;
+  DOM.form.requestSubmit();
+  await wait(0);
+
+  const localEntry1 = getRecent().find(i => i.videoType === "local");
+  assert(!!localEntry1, "local entry saved in recent list");
+  assert(localEntry1.video.startsWith("blob:"), "local video stored under a blob: address");
+  assert(localEntry1.subtitle.startsWith("blob:"), "local subtitle stored under a blob: address");
+  const videoBlob1 = localEntry1.video;
+  const subtitleBlob1 = localEntry1.subtitle;
+  assert(!window.revokedBlobs.includes(videoBlob1), "playing local video blob is alive while playing");
+  assert(!window.revokedBlobs.includes(subtitleBlob1), "playing local subtitle blob is alive while playing");
+
+  // Local progress is written back by blob address.
+  setDuration(100); setCurrentTime(40); fire("timeupdate");
+  assert(findEntry(videoBlob1).progress === 40, "local progress saved against the blob address");
+
+  // Switch to a second local source: the old blobs must be released first.
+  const dtVideo2 = new DataTransfer();
+  dtVideo2.items.add(new File([new Blob(["more-video-bytes"])], "movie2.mp4", { type: "video/mp4" }));
+  DOM.videoFile.files = dtVideo2.files;
+  const dtSub2 = new DataTransfer();
+  dtSub2.items.add(new File([new Blob(["WEBVTT2"])], "movie2.vtt", { type: "text/vtt" }));
+  DOM.subtitleFile.files = dtSub2.files;
+  DOM.form.requestSubmit();
+  await wait(0);
+  assert(window.revokedBlobs.includes(videoBlob1), "previous local video blob released on switch");
+  assert(window.revokedBlobs.includes(subtitleBlob1), "previous local subtitle blob released on switch");
+  const localEntry2 = getRecent().find(i => i.videoType === "local" && i.video !== videoBlob1);
+  assert(!!localEntry2, "second local source gets its own entry");
+  assert(findEntry(videoBlob1).progress === 40, "first local entry keeps its 40% progress after switch");
+
+  // Switching from local to URL also releases the local blobs.
+  DOM.videoLoadSelect.value = "url";
+  DOM.subtitleLoadSelect.value = "url";
+  DOM.videoUrl.value = URL_C;
+  DOM.subtitleUrl.value = "";
+  DOM.form.requestSubmit();
+  await wait(0);
+  assert(window.revokedBlobs.includes(localEntry2.video), "local video blob released when switching to URL");
+  assert(window.revokedBlobs.includes(localEntry2.subtitle), "local subtitle blob released when switching to URL");
+
+  // Clicking a local recent entry prompts reselection instead of auto-resuming.
+  renderRecent();
+  const localTitle = [...DOM.recentItems.querySelectorAll(".recent-title")]
+    .find(el => el.textContent.includes("movie.mp4"));
+  localTitle.click();
+  assert(window.swalCalls.includes(CONFIG.MESSAGES.RESELECT_LOCAL_VIDEO), "local entry shows reselect-video prompt");
+  assert(window.swalCalls.includes(CONFIG.MESSAGES.RESELECT_LOCAL_SUBTITLE), "local subtitle shows reselect-subtitle prompt");
+
+  // URL entry click keeps original behavior: fills the URL field, no alert.
+  window.swalCalls.length = 0;
+  const urlTitle = [...DOM.recentItems.querySelectorAll(".recent-title")]
+    .find(el => el.textContent.includes("other.mp4"));
+  urlTitle.click();
+  assert(DOM.videoUrl.value === URL_C, "URL recent entry fills the video URL field");
+  assert(window.swalCalls.length === 0, "URL recent entry shows no reselect alert");
+
+  section("T4: 30-item cap, export format and import round-trip");
+  localStorage.clear();
+  for (let i = 0; i < 31; i++) {
+    saveRecent("v" + i + ".mp4", "https://example.com/" + i + "/v.mp4", "url", "", "url");
+  }
+  const capped = getRecent();
+  assert(capped.length === 30, "list capped at 30 entries");
+  assert(capped[0].video === "https://example.com/30/v.mp4", "newest entry is first");
+  assert(!capped.some(i => i.video === "https://example.com/0/v.mp4"), "oldest entry dropped by cap");
+
+  // Export: intercept the blob and verify the on-disk format is unchanged.
+  DOM.exportButton.click();
+  await wait(0);
+  const exportBlobUrl = window.createdBlobs
+    .filter(u => !window.revokedBlobs.includes(u) || true)
+    .map(u => u)
+    .find(u => window.blobOwners[u] instanceof Blob &&
+                window.blobOwners[u].type === CONFIG.FILES.EXPORT_TYPE);
+  assert(!!exportBlobUrl, "export produced a JSON blob");
+  const exportedText = await window.blobOwners[exportBlobUrl].text();
+  const exported = JSON.parse(exportedText);
+  assert(Array.isArray(exported) && exported.length === 30, "export payload is the 30-item JSON array");
+  const expectedKeys = ["title", "video", "videoType", "subtitle", "subtitleType", "progress"].sort();
+  assert(
+    exported.every(i => Object.keys(i).sort().join(",") === expectedKeys.join(",")),
+    "every exported item keeps the original six fields"
+  );
+  assert(exported.every(i => typeof i.progress === "number"), "progress stays numeric (format unchanged)");
+
+  // Import round trip through the real file input + FileReader path.
+  const importFile = new File([exportedText], "neovid-recent.json", { type: "application/json" });
+  const dtImport = new DataTransfer();
+  dtImport.items.add(importFile);
+  DOM.recentFile.files = dtImport.files;
+  await wait(0);
+  DOM.recentFile.dispatchEvent(new Event("change"));
+  await wait(200);
+  assert(getRecent().length === 30, "import restores all 30 entries");
+  assert(JSON.stringify(getRecent()) === JSON.stringify(exported), "imported data equals exported data");
+  // Rejection of malformed import files is covered in invalid-import-test.html,
+  // because a programmatic second file selection cannot follow the app's own
+  // input.value="" reset inside one headless page (real user selections can).
+
+  section("T5: Resume Last button - URL resumes, local prompts reselection");
+  localStorage.clear();
+  seedRecent([
+    { title: "local.mp4", video: "blob:fake-local", videoType: "local", subtitle: "", subtitleType: "url", progress: 80 },
+  ]);
+  DOM.resumeButton.click();
+  await wait(0);
+  assert(window.swalCalls.includes(CONFIG.MESSAGES.RESELECT_LOCAL_VIDEO), "Resume Last on local entry prompts reselection");
+  assert(state.currentVideo !== "blob:fake-local", "local entry is not auto-loaded by Resume Last");
+
+  seedRecent([
+    { title: "c.mp4", video: URL_C, videoType: "url", subtitle: "", subtitleType: "url", progress: 33 },
+  ]);
+  DOM.resumeButton.click();
+  await wait(0);
+  assert(state.currentVideo === URL_C, "Resume Last loads the URL entry (original behavior)");
+
+  section("T6: pagehide flush writes current progress without touching other entries");
+  localStorage.clear();
+  seedRecent([
+    { title: "c.mp4", video: URL_C, videoType: "url", subtitle: "", subtitleType: "url", progress: 0 },
+    { title: "a.mp4", video: URL_A, videoType: "url", subtitle: "", subtitleType: "url", progress: 77 },
+  ]);
+  playVideo(URL_C, "", "c.mp4", "url", "url");
+  setDuration(50); setCurrentTime(25);
+  window.dispatchEvent(new Event("pagehide"));
+  assert(findEntry(URL_C).progress === 50, "pagehide flushes current video progress (25s/50s = 50%)");
+  assert(findEntry(URL_A).progress === 77, "pagehide flush leaves other entries untouched");
+
+  summary.textContent = passed + " passed, " + failed + " failed";
+  summary.className = failed ? "fail" : "pass";
+  document.title = failed ? ("FAILED " + failed + "/" + (passed + failed)) : "ALL PASS " + passed;
+  window.__testResults = { passed, failed };
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  runTests().catch(err => {
+    failed += 1;
+    log.textContent += "\nHARNESS ERROR: " + (err && err.stack ? err.stack : String(err)) + "\n";
+    summary.textContent = passed + " passed, " + failed + " failed";
+    summary.className = "fail";
+    document.title = "HARNESS ERROR";
+  });
+});
+</script>
+</body>
+</html>
