@@ -43,7 +43,7 @@ from MeowMusic.utils.database import (
 from MeowMusic.utils.decorators.language import languageCB
 from MeowMusic.utils.formatters import seconds_to_min
 from MeowMusic.utils.inline import close_markup, stream_markup, stream_markup_timer
-from MeowMusic.utils.stream.autoclear import auto_clean
+from MeowMusic.utils.stream.autoclear import auto_clean, replace_file_ref
 from MeowMusic.utils.thumbnails import get_thumb
 from strings import get_string
 
@@ -283,9 +283,7 @@ async def del_back_playlist(client, CallbackQuery, _):
                 return await mystic.edit_text(_["call_6"])
             if file_path and os.path.exists(file_path):
                 # queue me placeholder "vid_<id>" tha, ab asli file path save karo
-                if queued in config.autoclean:
-                    config.autoclean.remove(queued)
-                config.autoclean.append(file_path)
+                replace_file_ref(queued, file_path)
                 check[0]["file"] = file_path
             try:
                 image = await YouTube.thumbnail(videoid, True)

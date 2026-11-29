@@ -36,7 +36,11 @@ from MeowMusic.utils.database import (
 from MeowMusic.utils.exceptions import AssistantErr
 from MeowMusic.utils.formatters import check_duration, seconds_to_min, speed_converter
 from MeowMusic.utils.inline.play import stream_markup
-from MeowMusic.utils.stream.autoclear import auto_clean, clean_queue_files
+from MeowMusic.utils.stream.autoclear import (
+    auto_clean,
+    clean_queue_files,
+    replace_file_ref,
+)
 from MeowMusic.utils.thumbnails import get_thumb
 from strings import get_string
 
@@ -241,14 +245,24 @@ class Call(PyTgCalls):
             db[chat_id][0]["speed_path"] = out
             db[chat_id][0]["speed"] = speed
 
-    async def force_stop_stream(self, chat_id: int):
+    async def force_stop_stream(self, chat_id: int, settle: bool = True):
         await delete_old_message(chat_id)
         assistant = await group_assistant(self, chat_id)
         try:
             check = db.get(chat_id)
-            check.pop(0)
+            popped = check.pop(0) if check else None
         except Exception:
-            pass
+            popped = None
+        # Fully settle the replaced entry's file reference *before* the new
+        # entry is registered.  Without this the old reference leaks and the
+        # autoclean bookkeeping desyncs from the real on-disk references; with
+        # a shared file across groups the reference count keeps the file alive
+        # until every group has released it.
+        if settle and popped:
+            try:
+                await auto_clean(popped)
+            except Exception:
+                pass
         await remove_active_video_chat(chat_id)
         await remove_active_chat(chat_id)
         try:
@@ -459,9 +473,7 @@ class Call(PyTgCalls):
                 if file_path and os.path.exists(file_path):
                     # queue me placeholder "vid_<id>" tha, ab asli file path
                     # save karo taaki song khatam hone par ye file delete ho
-                    if queued in config.autoclean:
-                        config.autoclean.remove(queued)
-                    config.autoclean.append(file_path)
+                    replace_file_ref(queued, file_path)
                     check[0]["file"] = file_path
                 stream = self._build_stream(file_path, video=video)
                 try:

@@ -21,8 +21,81 @@ from MeowMusic.utils.exceptions import AssistantErr
 from MeowMusic.utils.inline import aq_markup, close_markup, stream_markup
 from MeowMusic.utils.pastebin import MeowBin
 from MeowMusic.utils.stream.autoclear import clean_queue_files
-from MeowMusic.utils.stream.queue import put_queue, put_queue_index
+from MeowMusic.utils.stream.queue import (
+    put_queue,
+    put_queue_index,
+    remove_queue_entry,
+)
 from MeowMusic.utils.thumbnails import get_thumb
+
+
+async def _reset_idle_queue(chat_id):
+    """Drop a stale queue (chat no longer active) releasing every reference."""
+    await clean_queue_files(db.get(chat_id))
+    db[chat_id] = []
+
+
+async def _enqueue_and_join(
+    chat_id,
+    original_chat_id,
+    queue_file,
+    join_file,
+    title,
+    duration_min,
+    user_name,
+    vidid,
+    user_id,
+    streamtype,
+    video,
+    forceplay,
+    thumbnail=None,
+    index: bool = False,
+):
+    """Enqueue an immediate-playback entry then join the voice chat.
+
+    The queue entry (and its file reference) is created *before*
+    ``join_call`` so that a failed join can be rolled back deterministically.
+    On failure the freshly created entry is removed and its reference
+    released; the on-disk file is deleted only when no other queue entry
+    still references it (e.g. the same song playing in another group).
+    """
+    if index:
+        entry = await put_queue_index(
+            chat_id,
+            original_chat_id,
+            queue_file,
+            title,
+            duration_min,
+            user_name,
+            vidid,
+            streamtype,
+            forceplay=forceplay,
+        )
+    else:
+        entry = await put_queue(
+            chat_id,
+            original_chat_id,
+            queue_file,
+            title,
+            duration_min,
+            user_name,
+            vidid,
+            user_id,
+            streamtype,
+            forceplay=forceplay,
+        )
+    try:
+        await Meow.join_call(
+            chat_id,
+            original_chat_id,
+            join_file,
+            video=video,
+            image=thumbnail,
+        )
+    except Exception:
+        await remove_queue_entry(chat_id, entry)
+        raise
+    return entry
 
 
 async def stream(
@@ -41,6 +114,8 @@ async def stream(
     if not result:
         return
     if forceplay:
+        # Settle the replaced entry's file reference before anything new is
+        # registered; remaining queued songs stay untouched behind the insert.
         await Meow.force_stop_stream(chat_id)
     if streamtype == "playlist":
         msg = f"{_['play_19']}\n\n"
@@ -80,8 +155,7 @@ async def stream(
                 msg += f"{_['play_20']} {position}\n\n"
             else:
                 if not forceplay:
-                    await clean_queue_files(db.get(chat_id))
-                    db[chat_id] = []
+                    await _reset_idle_queue(chat_id)
                 status = True if video else None
                 try:
                     file_path, direct = await YouTube.download(
@@ -89,25 +163,27 @@ async def stream(
                     )
                 except:
                     raise AssistantErr(_["play_14"])
-                await Meow.join_call(
-                    chat_id,
-                    original_chat_id,
-                    file_path,
-                    video=status,
-                    image=thumbnail,
-                )
-                await put_queue(
-                    chat_id,
-                    original_chat_id,
-                    file_path if direct else f"vid_{vidid}",
-                    title,
-                    duration_min,
-                    user_name,
-                    vidid,
-                    user_id,
-                    "video" if video else "audio",
-                    forceplay=forceplay,
-                )
+                queue_file = file_path if direct else f"vid_{vidid}"
+                try:
+                    await _enqueue_and_join(
+                        chat_id,
+                        original_chat_id,
+                        queue_file,
+                        file_path,
+                        title,
+                        duration_min,
+                        user_name,
+                        vidid,
+                        user_id,
+                        "video" if video else "audio",
+                        status,
+                        forceplay,
+                        thumbnail=thumbnail,
+                    )
+                except AssistantErr:
+                    raise
+                except Exception:
+                    raise AssistantErr(_["play_14"])
                 img = await get_thumb(vidid)
                 button = stream_markup(_, chat_id)
                 run = await app.send_photo(
@@ -174,27 +250,28 @@ async def stream(
             )
         else:
             if not forceplay:
-                await clean_queue_files(db.get(chat_id))
-                db[chat_id] = []
-            await Meow.join_call(
-                chat_id,
-                original_chat_id,
-                file_path,
-                video=status,
-                image=thumbnail,
-            )
-            await put_queue(
-                chat_id,
-                original_chat_id,
-                file_path if direct else f"vid_{vidid}",
-                title,
-                duration_min,
-                user_name,
-                vidid,
-                user_id,
-                "video" if video else "audio",
-                forceplay=forceplay,
-            )
+                await _reset_idle_queue(chat_id)
+            queue_file = file_path if direct else f"vid_{vidid}"
+            try:
+                await _enqueue_and_join(
+                    chat_id,
+                    original_chat_id,
+                    queue_file,
+                    file_path,
+                    title,
+                    duration_min,
+                    user_name,
+                    vidid,
+                    user_id,
+                    "video" if video else "audio",
+                    status,
+                    forceplay,
+                    thumbnail=thumbnail,
+                )
+            except AssistantErr:
+                raise
+            except Exception:
+                raise AssistantErr(_["play_14"])
             img = await get_thumb(vidid)
             button = stream_markup(_, chat_id)
             run = await app.send_photo(
@@ -235,21 +312,26 @@ async def stream(
             )
         else:
             if not forceplay:
-                await clean_queue_files(db.get(chat_id))
-                db[chat_id] = []
-            await Meow.join_call(chat_id, original_chat_id, file_path, video=None)
-            await put_queue(
-                chat_id,
-                original_chat_id,
-                file_path,
-                title,
-                duration_min,
-                user_name,
-                streamtype,
-                user_id,
-                "audio",
-                forceplay=forceplay,
-            )
+                await _reset_idle_queue(chat_id)
+            try:
+                await _enqueue_and_join(
+                    chat_id,
+                    original_chat_id,
+                    file_path,
+                    file_path,
+                    title,
+                    duration_min,
+                    user_name,
+                    streamtype,
+                    user_id,
+                    "audio",
+                    None,
+                    forceplay,
+                )
+            except AssistantErr:
+                raise
+            except Exception:
+                raise AssistantErr(_["play_14"])
             button = stream_markup(_, chat_id)
             run = await app.send_photo(
                 original_chat_id,
@@ -288,21 +370,26 @@ async def stream(
             )
         else:
             if not forceplay:
-                await clean_queue_files(db.get(chat_id))
-                db[chat_id] = []
-            await Meow.join_call(chat_id, original_chat_id, file_path, video=status)
-            await put_queue(
-                chat_id,
-                original_chat_id,
-                file_path,
-                title,
-                duration_min,
-                user_name,
-                streamtype,
-                user_id,
-                "video" if video else "audio",
-                forceplay=forceplay,
-            )
+                await _reset_idle_queue(chat_id)
+            try:
+                await _enqueue_and_join(
+                    chat_id,
+                    original_chat_id,
+                    file_path,
+                    file_path,
+                    title,
+                    duration_min,
+                    user_name,
+                    streamtype,
+                    user_id,
+                    "video" if video else "audio",
+                    status,
+                    forceplay,
+                )
+            except AssistantErr:
+                raise
+            except Exception:
+                raise AssistantErr(_["play_14"])
             if video:
                 await add_active_video_chat(chat_id)
             button = stream_markup(_, chat_id)
@@ -342,30 +429,30 @@ async def stream(
             )
         else:
             if not forceplay:
-                await clean_queue_files(db.get(chat_id))
-                db[chat_id] = []
+                await _reset_idle_queue(chat_id)
             n, file_path = await YouTube.video(link)
             if n == 0:
                 raise AssistantErr(_["str_3"])
-            await Meow.join_call(
-                chat_id,
-                original_chat_id,
-                file_path,
-                video=status,
-                image=thumbnail if thumbnail else None,
-            )
-            await put_queue(
-                chat_id,
-                original_chat_id,
-                f"live_{vidid}",
-                title,
-                duration_min,
-                user_name,
-                vidid,
-                user_id,
-                "video" if video else "audio",
-                forceplay=forceplay,
-            )
+            try:
+                await _enqueue_and_join(
+                    chat_id,
+                    original_chat_id,
+                    f"live_{vidid}",
+                    file_path,
+                    title,
+                    duration_min,
+                    user_name,
+                    vidid,
+                    user_id,
+                    "video" if video else "audio",
+                    status,
+                    forceplay,
+                    thumbnail=thumbnail if thumbnail else None,
+                )
+            except AssistantErr:
+                raise
+            except Exception:
+                raise AssistantErr(_["play_14"])
             img = await get_thumb(vidid)
             button = stream_markup(_, chat_id)
             run = await app.send_photo(
@@ -404,25 +491,27 @@ async def stream(
             )
         else:
             if not forceplay:
-                await clean_queue_files(db.get(chat_id))
-                db[chat_id] = []
-            await Meow.join_call(
-                chat_id,
-                original_chat_id,
-                link,
-                video=True if video else None,
-            )
-            await put_queue_index(
-                chat_id,
-                original_chat_id,
-                "index_url",
-                title,
-                duration_min,
-                user_name,
-                link,
-                "video" if video else "audio",
-                forceplay=forceplay,
-            )
+                await _reset_idle_queue(chat_id)
+            try:
+                await _enqueue_and_join(
+                    chat_id,
+                    original_chat_id,
+                    "index_url",
+                    link,
+                    title,
+                    duration_min,
+                    user_name,
+                    link,
+                    user_id,
+                    "video" if video else "audio",
+                    True if video else None,
+                    forceplay,
+                    index=True,
+                )
+            except AssistantErr:
+                raise
+            except Exception:
+                raise AssistantErr(_["play_14"])
             button = stream_markup(_, chat_id)
             run = await app.send_photo(
                 original_chat_id,

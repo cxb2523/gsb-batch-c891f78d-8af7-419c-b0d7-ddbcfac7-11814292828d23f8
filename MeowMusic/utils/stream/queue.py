@@ -9,9 +9,10 @@
 
 import asyncio
 
-from config import autoclean, time_to_seconds
+from config import time_to_seconds
 from MeowMusic.misc import db
 from MeowMusic.utils.formatters import check_duration, seconds_to_min
+from MeowMusic.utils.stream.autoclear import register_file, release_file
 
 
 async def put_queue(
@@ -51,8 +52,21 @@ async def put_queue(
             db[chat_id] = []
             db[chat_id].append(put)
     else:
-        db[chat_id].append(put)
-    autoclean.append(file)
+        db.setdefault(chat_id, []).append(put)
+    # Register the file reference only once the entry really lives in the
+    # queue.  If registration blows up, undo the queue mutation so we never
+    # carry an entry whose file is not tracked (and therefore never cleaned).
+    try:
+        register_file(file)
+    except Exception:
+        queue = db.get(chat_id)
+        if queue is not None:
+            try:
+                queue.remove(put)
+            except ValueError:
+                pass
+        raise
+    return put
 
 
 async def put_queue_index(
@@ -96,4 +110,32 @@ async def put_queue_index(
             db[chat_id] = []
             db[chat_id].append(put)
     else:
-        db[chat_id].append(put)
+        db.setdefault(chat_id, []).append(put)
+    try:
+        register_file(file)
+    except Exception:
+        queue = db.get(chat_id)
+        if queue is not None:
+            try:
+                queue.remove(put)
+            except ValueError:
+                pass
+        raise
+    return put
+
+
+async def remove_queue_entry(chat_id, entry) -> bool:
+    """Pull one previously enqueued entry back out and release its file ref.
+
+    Rollback helper used when a step after enqueue (e.g. joining the voice
+    chat) fails.  Returns True when the entry was found and removed.
+    """
+    queue = db.get(chat_id)
+    if not queue:
+        return False
+    try:
+        queue.remove(entry)
+    except ValueError:
+        return False
+    release_file(entry.get("file"))
+    return True

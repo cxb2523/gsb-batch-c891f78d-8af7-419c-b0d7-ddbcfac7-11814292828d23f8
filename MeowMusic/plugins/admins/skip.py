@@ -20,7 +20,7 @@ from MeowMusic.misc import db
 from MeowMusic.utils.database import get_loop
 from MeowMusic.utils.decorators import AdminRightsCheck
 from MeowMusic.utils.inline import close_markup, stream_markup
-from MeowMusic.utils.stream.autoclear import auto_clean
+from MeowMusic.utils.stream.autoclear import auto_clean, replace_file_ref
 from MeowMusic.utils.thumbnails import get_thumb
 
 
@@ -152,9 +152,7 @@ async def skip(cli, message: Message, _, chat_id):
             return await mystic.edit_text(_["call_6"])
         if file_path and os.path.exists(file_path):
             # queue me placeholder "vid_<id>" tha, ab asli file path save karo
-            if queued in config.autoclean:
-                config.autoclean.remove(queued)
-            config.autoclean.append(file_path)
+            replace_file_ref(queued, file_path)
             check[0]["file"] = file_path
         try:
             image = await YouTube.thumbnail(videoid, True)
