@@ -22,6 +22,17 @@ class ImageModel {
     this.isSelected = isSelected;
   }
 
+  /**
+   * @description Remaps the image position (x1/y1) and its drawn size (x2/y2)
+   * onto the new canvas coordinate base.
+   */
+  scaleCoordinates(scaleX: number, scaleY: number) {
+    this.x1 *= scaleX;
+    this.y1 *= scaleY;
+    this.x2 *= scaleX;
+    this.y2 *= scaleY;
+  }
+
   constructor(x1: number, y1: number, x2: number, y2: number, image: HTMLImageElement) {
     this.x1 = x1;
     this.y1 = y1;

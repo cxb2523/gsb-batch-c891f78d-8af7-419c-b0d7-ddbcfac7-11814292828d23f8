@@ -32,6 +32,22 @@ class PolygonModel extends BaseModel {
     this.fillColor = fillColor;
   }
 
+  /**
+   * @description Removes the polygon currently being drawn and its in-progress
+   * history entry.
+   */
+  static discardCurrentPolygon() {
+    const polygons = Store.allShapes.filter(
+      (shape) => shape instanceof PolygonModel
+    ) as PolygonModel[];
+    const lastPolygon = polygons[polygons.length - 1];
+    if (!lastPolygon) return;
+
+    const index = Store.allShapes.indexOf(lastPolygon);
+    if (index !== -1) Store.allShapes.splice(index, 1);
+    UndoRedoService.discardCreate(index);
+  }
+
   static drawCurrentPolygon(
     mouseRef: React.MutableRefObject<Mouse>,
     selectedStrokeColor: StrokeColor,

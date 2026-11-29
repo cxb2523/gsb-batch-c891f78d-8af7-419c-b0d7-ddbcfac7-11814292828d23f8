@@ -23,6 +23,17 @@ let fromShape: Shape;
 
 class ResizeService {
   /**
+   * @description Remaps the snapshot captured at mouse-down when the canvas
+   * visible area changes mid-resize, so the eventual RESIZE event stores both
+   * states in the same coordinate base.
+   */
+  static scaleInProgress(scaleX: number, scaleY: number) {
+    if (mouseDownFlag && fromShape) {
+      fromShape.scaleCoordinates(scaleX, scaleY);
+    }
+  }
+
+  /**
    * @description Detects the resize state of the selected shape and updates the cursor accordingly
    * @param cursor The current cursor state
    * @param mouseRef The mouse reference object

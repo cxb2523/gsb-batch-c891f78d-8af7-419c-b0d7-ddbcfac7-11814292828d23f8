@@ -29,6 +29,20 @@ class ArrowModel extends BaseModel {
     this.rightArrowHead = rightArrowHead;
   }
 
+  /**
+   * @description Removes the arrow currently being drawn and its in-progress
+   * history entry.
+   */
+  static discardCurrentArrow() {
+    const arrows = Store.allShapes.filter((shape) => shape instanceof ArrowModel) as ArrowModel[];
+    const lastArrow = arrows[arrows.length - 1];
+    if (!lastArrow) return;
+
+    const index = Store.allShapes.indexOf(lastArrow);
+    if (index !== -1) Store.allShapes.splice(index, 1);
+    UndoRedoService.discardCreate(index);
+  }
+
   static drawCurrentArrow(
     mouseRef: React.MutableRefObject<Mouse>,
     selectedStrokeColor: StrokeColor,

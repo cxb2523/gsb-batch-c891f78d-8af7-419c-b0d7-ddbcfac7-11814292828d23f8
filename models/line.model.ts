@@ -10,6 +10,20 @@ import UndoRedoService, { UndoRedoEventType } from '@/services/undo.redo.service
 import { Undo } from 'lucide-react';
 
 class LineModel extends BaseModel {
+  /**
+   * @description Removes the line currently being drawn and its in-progress
+   * history entry.
+   */
+  static discardCurrentLine() {
+    const lines = Store.allShapes.filter((shape) => shape instanceof LineModel) as LineModel[];
+    const lastLine = lines[lines.length - 1];
+    if (!lastLine) return;
+
+    const index = Store.allShapes.indexOf(lastLine);
+    if (index !== -1) Store.allShapes.splice(index, 1);
+    UndoRedoService.discardCreate(index);
+  }
+
   static drawCurrentLine(
     mouseRef: React.MutableRefObject<Mouse>,
     selectedStrokeColor: StrokeColor,

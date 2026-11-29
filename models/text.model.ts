@@ -22,6 +22,16 @@ class TextModel {
     this.isSelected = isSelected;
   }
 
+  /**
+   * @description Remaps the text anchor and its glyph size when the canvas
+   * visible area changes, keeping text proportional to the other shapes.
+   */
+  scaleCoordinates(scaleX: number, scaleY: number) {
+    this.x *= scaleX;
+    this.y *= scaleY;
+    this.fontSize *= scaleY;
+  }
+
   constructor(
     x: number,
     y: number,
@@ -272,6 +282,32 @@ class TextModel {
 
     return inputElements.some((inputElement) => {
       return document.activeElement === inputElement;
+    });
+  }
+
+  /**
+   * @description Remaps the text inputs currently being edited (they live in the
+   * DOM, not in the store) onto the new canvas coordinate base, so a resize
+   * while the text tool is active keeps text proportional to the other shapes.
+   */
+  static scaleHtmlText(parentDiv: HTMLElement | null, scaleX: number, scaleY: number) {
+    if (!parentDiv) return;
+
+    const allChildren = Array.from(parentDiv.children);
+
+    const inputElements = allChildren.filter((child) => {
+      return child.className === TextModel.TEXT_DIV_TAG;
+    });
+
+    inputElements.forEach((inputElement) => {
+      const input = inputElement as HTMLDivElement;
+      const left = parseFloat(input.style.left);
+      const top = parseFloat(input.style.top);
+      if (!Number.isNaN(left)) input.style.left = `${left * scaleX}px`;
+      if (!Number.isNaN(top)) input.style.top = `${top * scaleY}px`;
+
+      const fontSize = parseFloat(input.style.fontSize);
+      if (!Number.isNaN(fontSize)) input.style.fontSize = `${fontSize * scaleY}px`;
     });
   }
 

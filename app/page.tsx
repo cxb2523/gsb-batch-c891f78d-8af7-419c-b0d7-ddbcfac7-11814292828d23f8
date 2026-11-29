@@ -30,6 +30,7 @@ import { useTheme } from '@/providers/ThemeProvider';
 import { Theme } from '@/enums/Theme';
 import ActionsService from '@/services/actions.service';
 import GithubCard from '@/components/GithubCard';
+import CanvasService from '@/services/canvas.service';
 // import { useSocket } from '@/providers/SocketProvider';
 
 export type Mouse = {
@@ -47,6 +48,7 @@ export default function Home() {
 
   const parentRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const mouseRef = useRef<Mouse>({
     x: 0,
     y: 0,
@@ -95,21 +97,74 @@ export default function Home() {
 
   // const { socket, sendMsg } = useSocket();
 
-  const initCanvas = useCallback(() => {
-    if (!canvasRef.current) return;
-    const ratio = Math.ceil(window.devicePixelRatio);
+  /**
+   * @description Cancels the shape currently being drawn, if any, without
+   * leaving a partial entry in the store or the undo/redo history. Move and
+   * resize gestures are not cancelled here; their snapshots are remapped so the
+   * gesture can safely continue.
+   */
+  const discardInProgressShape = useCallback(() => {
+    if (!mouseRef.current.down) return;
+
+    switch (selectedTool) {
+      case Tools.Pen:
+        PenModel.discardCurrentPen();
+        break;
+      case Tools.Line:
+        LineModel.discardCurrentLine();
+        break;
+      case Tools.Polygon:
+        PolygonModel.discardCurrentPolygon();
+        break;
+      case Tools.Ellipse:
+        EllipseModel.discardCurrentEllipse();
+        break;
+      case Tools.Arrow:
+        ArrowModel.discardCurrentArrow();
+        break;
+      default:
+        // Select/Text/Image/Eraser have no shape being drawn.
+        return;
+    }
+
+    // End the interrupted stroke. Otherwise the next frame would treat the last
+    // completed shape as the one in progress and overwrite it.
+    mouseRef.current.down = false;
+  }, [selectedTool]);
+
+  /**
+   * @description Rebuilds the canvas bitmap for the current window size and
+   * pixel ratio, then remaps existing shapes and the undo/redo history onto the
+   * new coordinate base. A mid-gesture drag/resize snapshot is remapped too and
+   * the in-progress half-shape is dropped so it is never written to history.
+   * Repeated calls with an unchanged size are cheap no-ops.
+   */
+  const rebuildCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    canvas.width = window.innerWidth * ratio;
-    canvas.height = window.innerHeight * ratio;
-    canvas.style.width = `${window.innerWidth}px`;
-    canvas.style.height = `${window.innerHeight}px`;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(ratio, ratio);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-  }, []);
+    if (!canvas) return;
+
+    const { rebuilt, hadPrevious, scaleX, scaleY } = CanvasService.resize(canvas);
+    if (!rebuilt) return;
+
+    if (hadPrevious && (scaleX !== 1 || scaleY !== 1)) {
+      // One identity set shared by the store and the history prevents shapes
+      // referenced from both places from being scaled twice.
+      const visited = new Set<object>();
+      Store.scaleAllShapes(scaleX, scaleY, visited);
+      UndoRedoService.scaleAllShapes(scaleX, scaleY, visited);
+      MoveService.scaleInProgress(scaleX, scaleY);
+      ResizeService.scaleInProgress(scaleX, scaleY);
+      TextModel.scaleHtmlText(parentRef.current, scaleX, scaleY);
+    }
+
+    // Drop a shape that is still being drawn: its coordinates belong to the old
+    // base and its history event would reference an unconfirmed half-shape.
+    discardInProgressShape();
+
+    if (offscreenRef.current) {
+      CanvasService.syncOffscreen(canvas, offscreenRef.current);
+    }
+  }, [discardInProgressShape]);
 
   const detectSelectedShape = useCallback(() => {
     const allShapes = Store.allShapes;
@@ -211,7 +266,8 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    initCanvas();
+    // Build (or reuse) the canvas for the current window size and pixel ratio.
+    rebuildCanvas();
 
     let animateId: number;
 
@@ -221,14 +277,19 @@ export default function Home() {
 
     //offscreen canvas
     const offscreenCanvas = document.createElement('canvas');
-    offscreenCanvas.width = canvas.width;
-    offscreenCanvas.height = canvas.height;
+    offscreenRef.current = offscreenCanvas;
+    CanvasService.syncOffscreen(canvas, offscreenCanvas);
     const offscreenCtx = offscreenCanvas.getContext('2d');
 
     if (!offscreenCtx) return;
 
     const animate = () => {
       animateId = requestAnimationFrame(animate);
+
+      // Cheap no-op unless the window size or the device pixel ratio changed.
+      // Running it per frame handles pixel-ratio changes (e.g. moving between
+      // monitors) that do not emit a window resize event.
+      rebuildCanvas();
 
       //conversion to HTML or canvas happen before drawing anything else
       if (selectedTool === Tools.Text) {
@@ -370,6 +431,9 @@ export default function Home() {
 
     animate();
 
+    //rebuild the backing bitmap when the window (and therefore the canvas) is resized
+    window.addEventListener('resize', rebuildCanvas);
+
     //change theme of existing shapes
     Store.changeTheme(theme, parentRef.current as HTMLElement);
     UndoRedoService.changeTheme(theme);
@@ -378,12 +442,14 @@ export default function Home() {
     document.addEventListener('paste', pasteImageHandler);
     return () => {
       window.cancelAnimationFrame(animateId);
+      window.removeEventListener('resize', rebuildCanvas);
+      offscreenRef.current = null;
       document.removeEventListener('keydown', keyDownHandler);
       document.removeEventListener('paste', pasteImageHandler);
     };
   }, [
     draw,
-    initCanvas,
+    rebuildCanvas,
     selectedStrokeColor,
     selectedStrokeVariant,
     selectedStrokeWidth,

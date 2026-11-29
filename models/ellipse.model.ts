@@ -25,6 +25,22 @@ class EllipseModel extends BaseModel {
     this.fillColor = fillColor;
   }
 
+  /**
+   * @description Removes the ellipse currently being drawn and its in-progress
+   * history entry.
+   */
+  static discardCurrentEllipse() {
+    const ellipses = Store.allShapes.filter(
+      (shape) => shape instanceof EllipseModel
+    ) as EllipseModel[];
+    const lastEllipse = ellipses[ellipses.length - 1];
+    if (!lastEllipse) return;
+
+    const index = Store.allShapes.indexOf(lastEllipse);
+    if (index !== -1) Store.allShapes.splice(index, 1);
+    UndoRedoService.discardCreate(index);
+  }
+
   static drawCurrentEllipse(
     mouseRef: React.MutableRefObject<Mouse>,
     selectedStrokeColor: StrokeColor,

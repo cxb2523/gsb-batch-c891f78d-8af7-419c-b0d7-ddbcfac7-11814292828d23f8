@@ -18,6 +18,18 @@ class BaseModel {
     this.isSelected = isSelected;
   }
 
+  /**
+   * @description Remaps the shape coordinates when the canvas visible area changes.
+   * Coordinates are stored in CSS pixels relative to the canvas, so both the
+   * position and the size of the shape are scaled by the same factors.
+   */
+  scaleCoordinates(scaleX: number, scaleY: number) {
+    this.x1 *= scaleX;
+    this.y1 *= scaleY;
+    this.x2 *= scaleX;
+    this.y2 *= scaleY;
+  }
+
   constructor(
     x1: number,
     y1: number,

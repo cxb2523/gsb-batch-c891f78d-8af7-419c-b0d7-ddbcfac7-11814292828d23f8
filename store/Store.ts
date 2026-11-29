@@ -124,6 +124,21 @@ class Store {
     });
     TextModel.changeHtmlTextTheme(parentDiv, theme);
   }
+
+  /**
+   * @description Remaps every stored shape onto the new canvas coordinate base.
+   * @param scaleX Horizontal scale factor between the old and new visible width.
+   * @param scaleY Vertical scale factor between the old and new visible height.
+   * @param visited Identity set shared with the undo/redo history so a shape
+   * referenced from both places is only scaled once.
+   */
+  static scaleAllShapes(scaleX: number, scaleY: number, visited?: Set<object>) {
+    this.allShapes.forEach((shape) => {
+      if (visited?.has(shape)) return;
+      shape.scaleCoordinates(scaleX, scaleY);
+      visited?.add(shape);
+    });
+  }
 }
 
 export default Store;

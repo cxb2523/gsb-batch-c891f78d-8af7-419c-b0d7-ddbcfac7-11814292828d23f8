@@ -72,6 +72,29 @@ class UndoRedoService {
     return this.undoStack.pop();
   }
 
+  /**
+   * @description Removes the CREATE event still being recorded for a shape that
+   * is being abandoned before it was finished (for example when the canvas is
+   * rebuilt mid-stroke). Only the top CREATE at the given index is removed so a
+   * confirmed history entry can never be discarded accidentally.
+   * @returns true when an event was removed.
+   */
+  public static discardCreate(index: number) {
+    const last = this.undoStack[this.undoStack.length - 1];
+    if (
+      !last ||
+      last.type !== UndoRedoEventType.CREATE ||
+      last.shape.from !== null ||
+      last.index !== index
+    ) {
+      return false;
+    }
+
+    this.undoStack.pop();
+    if (pushFlag > 0) pushFlag--;
+    return true;
+  }
+
   public static removeAllTexts() {
     this.undoStack = this.undoStack.filter((event) => {
       return !(event.shape.from instanceof TextModel || event.shape.to instanceof TextModel);
@@ -231,6 +254,34 @@ class UndoRedoService {
 
     //change all shapes themes in redo stack
     this.redoStack.forEach(eventCallback());
+  }
+
+  /**
+   * @description Remaps every snapshot stored in the undo and redo stacks onto
+   * the new canvas coordinate base, so undoing after a window resize restores a
+   * shape at the same position it was drawn at.
+   * @param scaleX Horizontal scale factor between the old and new visible width.
+   * @param scaleY Vertical scale factor between the old and new visible height.
+   * @param visited Identity set shared with the store so a shape object that is
+   * both stored and referenced by an event is only scaled once.
+   */
+  static scaleAllShapes(scaleX: number, scaleY: number, visited?: Set<object>) {
+    const scaleEvent = (event: UndoRedoEvent) => {
+      const shapeFrom = event.shape.from;
+      if (shapeFrom && !visited?.has(shapeFrom)) {
+        shapeFrom.scaleCoordinates(scaleX, scaleY);
+        visited?.add(shapeFrom);
+      }
+
+      const shapeTo = event.shape.to;
+      if (shapeTo && !visited?.has(shapeTo)) {
+        shapeTo.scaleCoordinates(scaleX, scaleY);
+        visited?.add(shapeTo);
+      }
+    };
+
+    this.undoStack.forEach(scaleEvent);
+    this.redoStack.forEach(scaleEvent);
   }
 }
 

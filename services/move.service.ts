@@ -19,6 +19,18 @@ let mouseDownFlag = false;
 let fromShape: Shape;
 
 class MoveService {
+  /**
+   * @description Remaps the snapshot captured at mouse-down when the canvas
+   * visible area changes mid-drag. Without this the eventual MOVE event would
+   * pair an origin stored in the old coordinate base with a destination in the
+   * new one, writing an inconsistent entry into the undo history.
+   */
+  static scaleInProgress(scaleX: number, scaleY: number) {
+    if (mouseDownFlag && fromShape) {
+      fromShape.scaleCoordinates(scaleX, scaleY);
+    }
+  }
+
   static moveSelectedShape(mouseRef: React.MutableRefObject<Mouse>) {
     //mouse up will be true only when one tile mouse is down
     if (!mouseRef.current.down && mouseDownFlag) {

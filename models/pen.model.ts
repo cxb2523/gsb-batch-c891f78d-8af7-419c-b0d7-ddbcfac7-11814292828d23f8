@@ -17,9 +17,36 @@ class PenModel extends BaseModel {
   y2: number = 0;
   path: Point[] = [];
 
+  /**
+   * @description Scales the actual pen coordinates.
+   * The pen bounding box (x1..y2) stores path indices for hit detection, so it
+   * must not be treated as a coordinate and is left untouched.
+   */
+  scaleCoordinates(scaleX: number, scaleY: number) {
+    this.path.forEach((point) => {
+      point.x *= scaleX;
+      point.y *= scaleY;
+    });
+  }
+
   constructor(path: Point[], color: StrokeColor, size: number, variant: StrokeVariant) {
     super(0, 0, 0, 0, color, size, variant);
     this.path = path;
+  }
+
+  /**
+   * @description Removes the pen currently being drawn, together with its
+   * in-progress CREATE history entry, so a canvas rebuild cannot leave a
+   * half-drawn shape behind.
+   */
+  static discardCurrentPen() {
+    const allPens = Store.allShapes.filter((shape) => shape instanceof PenModel) as PenModel[];
+    const lastPen = allPens[allPens.length - 1];
+    if (!lastPen) return;
+
+    const index = Store.allShapes.indexOf(lastPen);
+    if (index !== -1) Store.allShapes.splice(index, 1);
+    UndoRedoService.discardCreate(index);
   }
 
   static drawCurrentPen(
