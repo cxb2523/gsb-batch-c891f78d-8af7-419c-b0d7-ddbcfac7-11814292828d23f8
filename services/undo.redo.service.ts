@@ -7,7 +7,7 @@ import ArrowModel from '@/models/arrow.model';
 import PolygonModel from '@/models/polygon.model';
 import TextModel from '@/models/text.model';
 import ImageModel from '@/models/image.model';
-import { deepCopy } from '@/utils/Utils';
+import { deepCopy, restoreShapeValues } from '@/utils/Utils';
 import { Theme } from '@/enums/Theme';
 import ThemeService from '@/services/theme.service';
 
@@ -108,18 +108,15 @@ class UndoRedoService {
         break;
       case UndoRedoEventType.MOVE:
         //move the shape back to its previous position by deleting the current shape and adding the previous shape
-        Store.allShapes.splice(event.index, 1);
-        Store.allShapes.splice(event.index, 0, event.shape.from!);
+        this.replaceShape(event.index, event.shape.from!, event.shape.to);
         break;
       case UndoRedoEventType.RESIZE:
         //resize the shape back to its previous size by deleting the current shape and adding the previous shape
-        Store.allShapes.splice(event.index, 1);
-        Store.allShapes.splice(event.index, 0, event.shape.from!);
+        this.replaceShape(event.index, event.shape.from!, event.shape.to);
         break;
       case UndoRedoEventType.UPDATE:
         //update the shape back to its previous state by deleting the current shape and adding the previous shape
-        Store.allShapes.splice(event.index, 1);
-        Store.allShapes.splice(event.index, 0, event.shape.from!);
+        this.replaceShape(event.index, event.shape.from!, event.shape.to);
         break;
     }
   }
@@ -146,20 +143,76 @@ class UndoRedoService {
         break;
       case UndoRedoEventType.MOVE:
         //move the shape back to its previous position by deleting the current shape and adding the previous shape
-        Store.allShapes.splice(event.index, 1);
-        Store.allShapes.splice(event.index, 0, event.shape.to!);
+        this.replaceShape(event.index, event.shape.to!, event.shape.from);
         break;
       case UndoRedoEventType.RESIZE:
         //resize the shape back to its previous size by deleting the current shape and adding the previous shape
-        Store.allShapes.splice(event.index, 1);
-        Store.allShapes.splice(event.index, 0, event.shape.to!);
+        this.replaceShape(event.index, event.shape.to!, event.shape.from);
         break;
       case UndoRedoEventType.UPDATE:
         //update the shape back to its previous state by deleting the current shape and adding the previous shape
-        Store.allShapes.splice(event.index, 1);
-        Store.allShapes.splice(event.index, 0, event.shape.to!);
+        this.replaceShape(event.index, event.shape.to!, event.shape.from);
         break;
     }
+  }
+
+  /**
+   * @description Replaces the shape at `index` with the given target shape, but keeps the identity
+   * of the live object whenever possible. The live object may be referenced by other undo/redo
+   * events (a CREATE event shares the store instance) or by text inputs, so replacing it with a
+   * detached snapshot would leave those references pointing at stale coordinates.
+   * @param index Index of the shape in the store
+   * @param target The snapshot that should become the current state
+   * @param previous The snapshot of the current state
+   */
+  private static replaceShape(index: number, target: Shape, previous: Shape | null) {
+    const existing = Store.allShapes[index];
+
+    if (
+      existing &&
+      target &&
+      existing.constructor === target.constructor &&
+      !(existing instanceof ImageModel)
+    ) {
+      //the image element is not part of the deep copy, so images are always swapped
+      restoreShapeValues(existing, target, ['isSelected']);
+      return;
+    }
+
+    //fall back to swapping the objects while keeping the old object selectable state
+    if (previous) {
+      previous.setIsSelected(false);
+    }
+    Store.allShapes.splice(index, 1);
+    Store.allShapes.splice(index, 0, target);
+  }
+
+  /**
+   * @description Scales every snapshot kept in the undo and redo stacks into the new canvas
+   * coordinate space. Snapshots share objects with the store (a CREATE event references the live
+   * shape), therefore the same `visited` set has to be used by all the callers of a resize pass.
+   * @param sx Horizontal scale factor
+   * @param sy Vertical scale factor
+   * @param sizeScale Scale factor used for sizes that cannot be scaled per axis
+   * @param visited Objects that were already transformed
+   */
+  static scaleAll(
+    sx: number,
+    sy: number,
+    sizeScale: number,
+    visited: WeakSet<object> = new WeakSet<object>()
+  ) {
+    const scaleEvent = (event: UndoRedoEvent) => {
+      if (event.shape.from) {
+        Store.scaleShape(event.shape.from, sx, sy, sizeScale, visited);
+      }
+      if (event.shape.to) {
+        Store.scaleShape(event.shape.to, sx, sy, sizeScale, visited);
+      }
+    };
+
+    this.undoStack.forEach(scaleEvent);
+    this.redoStack.forEach(scaleEvent);
   }
 
   static filterEmptyShapes(selectedTool: Tools) {

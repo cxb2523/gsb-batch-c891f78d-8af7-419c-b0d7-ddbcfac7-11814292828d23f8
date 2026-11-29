@@ -275,6 +275,32 @@ class TextModel {
     });
   }
 
+  /**
+   * @description Rescales the html inputs used to edit texts. While the text tool is active the
+   * texts are not part of the store, they live in content editable divs, so a canvas rebuild has to
+   * move them explicitly to keep their coordinates on the same basis as the canvas.
+   */
+  static scaleHtmlTexts(parentDiv: HTMLElement, sx: number, sy: number, sizeScale: number) {
+    const allChildren = Array.from(parentDiv.children);
+
+    const inputElements = allChildren.filter((child) => {
+      return child.className === TextModel.TEXT_DIV_TAG;
+    });
+
+    inputElements.forEach((inputElement) => {
+      const input = inputElement as HTMLDivElement;
+      const left = parseFloat(input.style.left) || 0;
+      const top = parseFloat(input.style.top) || 0;
+      const fontSize = parseFloat(input.style.fontSize) || 0;
+
+      input.style.left = `${left * sx}px`;
+      input.style.top = `${top * sy}px`;
+      if (fontSize > 0) {
+        input.style.fontSize = `${fontSize * sizeScale}px`;
+      }
+    });
+  }
+
   static changeHtmlTextTheme(parentDiv: HTMLElement, theme: Theme) {
     // because it catches rgba value to only rgb if it has alpha value 1, so we have do some string manipulation
     const allChildren = Array.from(parentDiv.children);

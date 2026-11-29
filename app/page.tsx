@@ -30,6 +30,7 @@ import { useTheme } from '@/providers/ThemeProvider';
 import { Theme } from '@/enums/Theme';
 import ActionsService from '@/services/actions.service';
 import GithubCard from '@/components/GithubCard';
+import CanvasService from '@/services/canvas.service';
 // import { useSocket } from '@/providers/SocketProvider';
 
 export type Mouse = {
@@ -94,22 +95,6 @@ export default function Home() {
   const [selectedFontFamily, setSelectedFontFamily] = useState<string>(Fonts.Arial);
 
   // const { socket, sendMsg } = useSocket();
-
-  const initCanvas = useCallback(() => {
-    if (!canvasRef.current) return;
-    const ratio = Math.ceil(window.devicePixelRatio);
-    const canvas = canvasRef.current;
-    canvas.width = window.innerWidth * ratio;
-    canvas.height = window.innerHeight * ratio;
-    canvas.style.width = `${window.innerWidth}px`;
-    canvas.style.height = `${window.innerHeight}px`;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(ratio, ratio);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-  }, []);
 
   const detectSelectedShape = useCallback(() => {
     const allShapes = Store.allShapes;
@@ -211,24 +196,39 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    initCanvas();
-
     let animateId: number;
 
     const canvas = canvasRef.current as HTMLCanvasElement;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    //offscreen canvas
+    //offscreen canvas, its size follows the visible canvas so batches are drawn 1:1
     const offscreenCanvas = document.createElement('canvas');
-    offscreenCanvas.width = canvas.width;
-    offscreenCanvas.height = canvas.height;
     const offscreenCtx = offscreenCanvas.getContext('2d');
 
     if (!offscreenCtx) return;
 
     const animate = () => {
       animateId = requestAnimationFrame(animate);
+
+      //rebuild the canvas size only when the viewport actually changed, never every frame
+      const rebuild = CanvasService.sync(
+        canvasRef.current as HTMLCanvasElement,
+        offscreenCanvas,
+        CanvasService.getViewportSize(),
+        parentRef.current
+      );
+      //the stored pointer position still uses the old coordinates, remap it so the next pointer event
+      //cannot move or draw the shape by a stale delta
+      if (rebuild) {
+        mouseRef.current.x *= rebuild.scaleX;
+        mouseRef.current.y *= rebuild.scaleY;
+        mouseRef.current.prevX *= rebuild.scaleX;
+        mouseRef.current.prevY *= rebuild.scaleY;
+      }
+      //the rebuild could have replaced the context transform, always draw with the current one
+      const currentCtx = (canvasRef.current as HTMLCanvasElement).getContext('2d');
+      if (!currentCtx) return;
 
       //conversion to HTML or canvas happen before drawing anything else
       if (selectedTool === Tools.Text) {
@@ -241,6 +241,11 @@ export default function Home() {
       if (selectedTool !== Tools.Select) {
         SelectionService.clearAllSelections();
       }
+
+      //while a rebuild just happened the gesture state mixes the old and the new coordinate basis,
+      //suspend recording so a half finished drag can not be written into the history
+      MoveService.setRecordingSuspended(rebuild !== null);
+      ResizeService.setRecordingSuspended(rebuild !== null);
 
       switch (selectedTool) {
         case Tools.Select:
@@ -364,11 +369,37 @@ export default function Home() {
 
       canvas.style.cursor = mouseRef.current.cursor;
 
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(offscreenCanvas, 0, 0);
+      //copy the offscreen buffer 1:1 in device pixels; both buffers share the same ratio scaled
+      //backing store, so no context transform may be applied to this blit
+      currentCtx.save();
+      currentCtx.setTransform(1, 0, 0, 1, 0, 0);
+      currentCtx.clearRect(0, 0, canvas.width, canvas.height);
+      currentCtx.drawImage(offscreenCanvas, 0, 0);
+      currentCtx.restore();
     };
 
     animate();
+
+    //handle window resizes as soon as they happen instead of waiting for the next animation frame,
+    //so the shapes, the undo/redo snapshots and the pointer state are moved to the new basis while
+    //no frame is drawn with a mismatched canvas
+    const handleResize = () => {
+      if (!canvasRef.current) return;
+      const rebuild = CanvasService.sync(
+        canvasRef.current,
+        offscreenCanvas,
+        CanvasService.getViewportSize(),
+        parentRef.current
+      );
+      if (rebuild) {
+        mouseRef.current.x *= rebuild.scaleX;
+        mouseRef.current.y *= rebuild.scaleY;
+        mouseRef.current.prevX *= rebuild.scaleX;
+        mouseRef.current.prevY *= rebuild.scaleY;
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
 
     //change theme of existing shapes
     Store.changeTheme(theme, parentRef.current as HTMLElement);
@@ -378,12 +409,13 @@ export default function Home() {
     document.addEventListener('paste', pasteImageHandler);
     return () => {
       window.cancelAnimationFrame(animateId);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
       document.removeEventListener('keydown', keyDownHandler);
       document.removeEventListener('paste', pasteImageHandler);
     };
   }, [
     draw,
-    initCanvas,
     selectedStrokeColor,
     selectedStrokeVariant,
     selectedStrokeWidth,
@@ -426,15 +458,32 @@ export default function Home() {
   }, [socket]);
   */
 
+  const getCanvasPoint = useCallback((clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+
+    //map the pointer from the css size back to the canvas coordinate basis. after a rebuild the
+    //canvas is rescaled to the new viewport, the css box can briefly differ until the next frame
+    const rect = canvas.getBoundingClientRect();
+    const basis = CanvasService.getBasis();
+    //before the first frame the basis is not initialized yet, the canvas css size is the basis then
+    const scaleX = basis.width > 0 && rect.width > 0 ? basis.width / rect.width : 1;
+    const scaleY = basis.height > 0 && rect.height > 0 ? basis.height / rect.height : 1;
+
+    return {
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY,
+    };
+  }, []);
+
   const handleMouseMove = throttle(
     (e: React.MouseEvent<HTMLCanvasElement> | MouseEvent) => {
       if (!canvasRef.current) return;
 
-      const canvas = canvasRef.current;
-      const rect = canvas.getBoundingClientRect();
+      const point = getCanvasPoint(e.clientX, e.clientY);
       mouseRef.current = {
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top,
+        x: point.x,
+        y: point.y,
         prevX: mouseRef.current.x,
         prevY: mouseRef.current.y,
         down: mouseRef.current.down,
@@ -502,11 +551,10 @@ export default function Home() {
     (e: React.TouchEvent<HTMLCanvasElement>) => {
       if (!canvasRef.current) return;
 
-      const canvas = canvasRef.current;
-      const rect = canvas.getBoundingClientRect();
+      const point = getCanvasPoint(e.touches[0].clientX, e.touches[0].clientY);
       mouseRef.current = {
-        x: e.touches[0].clientX - rect.left,
-        y: e.touches[0].clientY - rect.top,
+        x: point.x,
+        y: point.y,
         prevX: mouseRef.current.x,
         prevY: mouseRef.current.y,
         down: mouseRef.current.down,

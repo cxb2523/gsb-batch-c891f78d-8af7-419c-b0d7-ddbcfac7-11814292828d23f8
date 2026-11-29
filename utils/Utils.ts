@@ -55,3 +55,31 @@ export function deepCopy<T>(source: T): T {
   }
   return objectCopy;
 }
+
+/**
+ * Restores the values of a shape from a previously captured snapshot without
+ * changing the identity of the target object. Keys listed in `preserveKeys`
+ * keep the target's current value (for example the live image element or the
+ * current selection state).
+ */
+export function restoreShapeValues<T extends object>(
+  target: T,
+  source: T,
+  preserveKeys: string[] = []
+): void {
+  if (!target || !source) return;
+
+  const preserved: Record<string, unknown> = {};
+  preserveKeys.forEach((key) => {
+    preserved[key] = (target as Record<string, unknown>)[key];
+  });
+
+  const snapshot = deepCopy(source) as Record<string, unknown>;
+  Object.keys(snapshot).forEach((key) => {
+    (target as Record<string, unknown>)[key] = snapshot[key];
+  });
+
+  Object.keys(preserved).forEach((key) => {
+    (target as Record<string, unknown>)[key] = preserved[key];
+  });
+}

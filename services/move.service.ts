@@ -17,9 +17,39 @@ let isMouseDown = false;
 //only one time mouse down flag
 let mouseDownFlag = false;
 let fromShape: Shape;
+//set for the frame(s) in which a canvas rebuild happened; nothing is recorded while it is true
+let recordingSuspended = false;
 
 class MoveService {
+  /**
+   * @description Called when the canvas coordinate basis changed: scale the snapshot captured at
+   * mouse down with the very same factors as the live shape, so the "from"/"to" pair of the drag
+   * stays in one coordinate space and a later undo restores the right position.
+   */
+  static scalePendingState(
+    sx: number,
+    sy: number,
+    sizeScale: number,
+    visited: WeakSet<object> = new WeakSet<object>()
+  ) {
+    if (!fromShape) return;
+    Store.scaleShape(fromShape, sx, sy, sizeScale, visited);
+  }
+
+  /**
+   * @description Stops the service from writing a gesture into the history. Called right before the
+   * canvas is rebuilt for one frame and released afterwards, so a move whose "from" snapshot was
+   * captured before the rebuild can not be committed with mixed coordinates.
+   */
+  static setRecordingSuspended(suspended: boolean) {
+    recordingSuspended = suspended;
+  }
+
   static moveSelectedShape(mouseRef: React.MutableRefObject<Mouse>) {
+    //a canvas rebuild is underway: the gesture state does not match the new coordinate basis, the
+    //history must not be touched until the gesture is cleanly restarted
+    if (Store.isCanvasResizing || recordingSuspended) return;
+
     //mouse up will be true only when one tile mouse is down
     if (!mouseRef.current.down && mouseDownFlag) {
       mouseDownFlag = false;

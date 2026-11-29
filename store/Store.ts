@@ -22,6 +22,13 @@ export type Shape =
 class Store {
   static allShapes: Shape[] = [];
 
+  /**
+   * True while the canvas is being rebuilt after a viewport change. Interaction code checks this
+   * flag to avoid writing half finished gestures captured with the old coordinate basis into the
+   * undo/redo history.
+   */
+  static isCanvasResizing = false;
+
   static getFilter(shape: Shape) {
     //get all filters for shapes
     switch (shape.constructor) {
@@ -115,6 +122,87 @@ class Store {
           break;
       }
     });
+  }
+
+  /**
+   * @description Scales a shape into a new canvas coordinate space.
+   * Every shape object is registered in `visited` so that objects shared between
+   * the store and the undo/redo stacks (a CREATE event holds a live reference to
+   * the shape in the store) are only transformed once.
+   * @param shape The shape to scale
+   * @param sx Horizontal scale factor
+   * @param sy Vertical scale factor
+   * @param sizeScale Scale factor used for sizes that cannot be scaled per axis (font size)
+   * @param visited Set of already transformed objects
+   */
+  static scaleShape(
+    shape: Shape,
+    sx: number,
+    sy: number,
+    sizeScale: number,
+    visited: WeakSet<object>
+  ) {
+    if (!shape || visited.has(shape)) return;
+    visited.add(shape);
+
+    switch (shape.constructor) {
+      case PenModel: {
+        //the bounding box of a pen stores path indexes, only the path holds coordinates
+        const pen = shape as PenModel;
+        pen.path.forEach((point) => {
+          point.x *= sx;
+          point.y *= sy;
+        });
+        pen.strokeWidth *= sizeScale;
+        break;
+      }
+      case LineModel:
+      case EllipseModel:
+      case ArrowModel:
+      case PolygonModel: {
+        const baseShape = shape as BaseModel;
+        baseShape.x1 *= sx;
+        baseShape.y1 *= sy;
+        baseShape.x2 *= sx;
+        baseShape.y2 *= sy;
+        baseShape.strokeWidth *= sizeScale;
+        break;
+      }
+      case TextModel: {
+        const text = shape as TextModel;
+        text.x *= sx;
+        text.y *= sy;
+        text.fontSize *= sizeScale;
+        break;
+      }
+      case ImageModel: {
+        //x1/y1 is the top left corner and x2/y2 is the width/height of the image
+        const image = shape as ImageModel;
+        image.x1 *= sx;
+        image.y1 *= sy;
+        image.x2 *= sx;
+        image.y2 *= sy;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /**
+   * @description Scales every stored shape into the new canvas coordinate space.
+   * @param sx Horizontal scale factor
+   * @param sy Vertical scale factor
+   * @param sizeScale Scale factor used for sizes that cannot be scaled per axis
+   * @param visited Objects that were already transformed
+   */
+  static scaleAllShapes(
+    sx: number,
+    sy: number,
+    sizeScale: number,
+    visited: WeakSet<object> = new WeakSet<object>()
+  ) {
+    this.allShapes.forEach((shape) => this.scaleShape(shape, sx, sy, sizeScale, visited));
   }
 
   static changeTheme(theme: Theme, parentDiv: HTMLElement) {

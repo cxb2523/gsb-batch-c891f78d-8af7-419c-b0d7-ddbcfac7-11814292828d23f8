@@ -14,6 +14,14 @@ import { Theme } from '@/enums/Theme';
 class EraserService {
   static eraserTrail: { x: number; y: number }[] = [];
 
+  /**
+   * @description Drops the transient eraser trail after a canvas rebuild, its points were captured
+   * with the previous coordinate basis and would draw a wrong trail across the canvas.
+   */
+  static clearTrail() {
+    EraserService.eraserTrail = [];
+  }
+
   static drawEraser(
     mouseRef: React.MutableRefObject<Mouse>,
     ctx: CanvasRenderingContext2D,

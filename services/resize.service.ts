@@ -20,6 +20,8 @@ let isMouseDown = false;
 //only one time mouse down flag
 let mouseDownFlag = false;
 let fromShape: Shape;
+//set for the frame(s) in which a canvas rebuild happened; nothing is recorded while it is true
+let recordingSuspended = false;
 
 class ResizeService {
   /**
@@ -230,10 +232,35 @@ class ResizeService {
   }
 
   /**
+   * @description See MoveService.scalePendingState: the resize snapshot captured at mouse down has
+   * to follow the same coordinate change as the live shape.
+   */
+  static scalePendingState(
+    sx: number,
+    sy: number,
+    sizeScale: number,
+    visited: WeakSet<object> = new WeakSet<object>()
+  ) {
+    if (!fromShape) return;
+    Store.scaleShape(fromShape, sx, sy, sizeScale, visited);
+  }
+
+  /**
+   * @description See MoveService.setRecordingSuspended.
+   */
+  static setRecordingSuspended(suspended: boolean) {
+    recordingSuspended = suspended;
+  }
+
+  /**
    * @description Resizes the selected shape based on the resize state
    * @param mouseRef The mouse reference object
    */
   static resizeSelectedShape(mouseRef: React.MutableRefObject<Mouse>) {
+    //a canvas rebuild is underway: the gesture state does not match the new coordinate basis, the
+    //history must not be touched until the gesture is cleanly restarted
+    if (Store.isCanvasResizing || recordingSuspended) return;
+
     //mouse up will be true only when one tile mouse is down
     if (!mouseRef.current.down && mouseDownFlag) {
       mouseDownFlag = false;
