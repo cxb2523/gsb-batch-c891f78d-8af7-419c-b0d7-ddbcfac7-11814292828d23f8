@@ -167,9 +167,27 @@ function ensureGLSize(w: number, h: number) {
   if (glCanvas.height < h) glCanvas.height = h
 }
 
-function drawToGL(g: WebGLRenderingContext, info: ProgramInfo, w: number, h: number, u: ResolvedUniforms, time: number, pixelRatio: number) {
-  ensureGLSize(w, h)
+/** Sets the shared drawing buffer to exactly w×h. Exports only: live layers use ensureGLSize. */
+function setGLSize(w: number, h: number) {
+  if (!glCanvas) return
+  const nw = Math.max(1, Math.round(w))
+  const nh = Math.max(1, Math.round(h))
+  if (glCanvas.width !== nw) glCanvas.width = nw
+  if (glCanvas.height !== nh) glCanvas.height = nh
+}
+
+/** The viewport the last draw on the shared context set, so an export can put it back. */
+let lastViewport = { x: 0, y: 0, w: 1, h: 1 }
+
+/**
+ * Draws one quad with the given uniforms into the current drawing buffer. It owns the
+ * viewport and program bindings but never resizes the buffer: live frames grow it to
+ * fit a layer, exports size it for the export. Both paths always set everything they
+ * read, so a draw never inherits the other path's GL state.
+ */
+function paintToGL(g: WebGLRenderingContext, info: ProgramInfo, w: number, h: number, u: ResolvedUniforms, time: number, pixelRatio: number) {
   g.viewport(0, 0, w, h)
+  lastViewport = { x: 0, y: 0, w, h }
   g.useProgram(info.program)
   g.bindBuffer(g.ARRAY_BUFFER, quad)
   g.enableVertexAttribArray(0)
@@ -180,6 +198,11 @@ function drawToGL(g: WebGLRenderingContext, info: ProgramInfo, w: number, h: num
   for (let i = 0; i < 4; i++) g.uniform3fv(info.colors[i], u.colors[i])
   for (let i = 0; i < 5; i++) g.uniform1f(info.numbers[i], u.numbers[i])
   g.drawArrays(g.TRIANGLES, 0, 3)
+}
+
+function drawToGL(g: WebGLRenderingContext, info: ProgramInfo, w: number, h: number, u: ResolvedUniforms, time: number, pixelRatio: number) {
+  ensureGLSize(w, h)
+  paintToGL(g, info, w, h, u, time, pixelRatio)
 }
 
 /** Copies the bottom-left w×h region of the GL buffer (where the viewport rendered) into a 2D context. */
@@ -194,6 +217,13 @@ const instances = new Set<Instance>()
 const byCanvas = new WeakMap<Element, Instance>()
 let rafId = 0
 let idleTimer: ReturnType<typeof setTimeout> | null = null
+/**
+ * While an export is drawing into the shared context, the live loop must not touch
+ * it: both would overwrite each other's viewport, program and framebuffer bindings.
+ * Exports are synchronous, so this mostly documents the invariant (and guards
+ * against a future async readback), but frame() honours it either way.
+ */
+let exporting = 0
 let lastNow = 0
 let reducedMotion = false
 let costEMA = 0
@@ -328,6 +358,14 @@ function frame(now: number) {
     lastNow = 0
     return
   }
+  // An export owns the shared context: defer a frame that lands mid-export instead of
+  // drawing into its viewport/drawing buffer. Restart the clock so the animation
+  // doesn't jump by the export's duration.
+  if (exporting > 0) {
+    lastNow = 0
+    rafId = requestAnimationFrame(frame)
+    return
+  }
   const dt = lastNow ? Math.min(Math.max((now - lastNow) / 1000, 0), 0.1) : 0
   lastNow = now
   parity ^= 1
@@ -450,14 +488,26 @@ export function renderShaderToDataURL(spec: ShaderSpec, width: number, height: n
   const rw = Math.max(1, Math.round(w * fit))
   const rh = Math.max(1, Math.round(h * fit))
 
+  // The export owns the shared context: give it a drawing buffer sized exactly for the
+  // export (a larger live buffer would leave stale rows under the blit), and put the
+  // buffer, viewport and scheduling back where they were when it is done.
   const prevW = glCanvas.width
   const prevH = glCanvas.height
-  drawToGL(g, info, rw, rh, u, Number.isFinite(time) ? time : 0, fit)
-  blit(ctx, rw, rh, w, h)
-  // don't keep a huge export-sized buffer alive
-  if (glCanvas.width > MAX_SIDE || glCanvas.height > MAX_SIDE) {
-    glCanvas.width = Math.min(glCanvas.width, Math.max(prevW, 1))
-    glCanvas.height = Math.min(glCanvas.height, Math.max(prevH, 1))
+  const prevViewport = lastViewport
+  exporting++
+  try {
+    setGLSize(rw, rh)
+    paintToGL(g, info, rw, rh, u, Number.isFinite(time) ? time : 0, fit)
+    blit(ctx, rw, rh, w, h)
+  } finally {
+    setGLSize(prevW, prevH)
+    if (!g.isContextLost()) g.viewport(prevViewport.x, prevViewport.y, prevViewport.w, prevViewport.h)
+    lastViewport = prevViewport
+    exporting--
+    // resizing the buffer cleared it, and the export left its own frame in it: repaint
+    // every live layer on the next frame so no canvas shows leftover export pixels
+    for (const inst of instances) inst.dirty = true
+    if (exporting === 0) kick()
   }
   return out.toDataURL('image/png')
 }
