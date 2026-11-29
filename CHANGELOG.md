@@ -7,9 +7,27 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 ### Added
 - `.ghps` config
+- `tests/acceptance.js` switch-source acceptance test
+- `getProgressPercent` function
+- `writeCurrentProgress` function
+- `releaseMediaSource` function
+- `resetPlayerState` function
+- `watchForMetadata` function
+- `applySavedPosition` function
+- `settleRestore` function
+- `isCurrentSourceReady` function
+- `canSeekToSavedPosition` function
+- `resolveMediaUrl` function
 ### Changed
 - Unnecessary page reload bug fixed
 - `loadFromQuery` function modified
+- `playVideo` function now writes back progress, releases old media, then restores new progress
+- `saveRecent` and `removeRecent` now key entries by video address instead of title
+- `updateProgress` now waits for progress restore before writing
+- `loadPlayerTime` replaced by token-guarded restore flow
+- Concurrent source switches now apply only the last request's progress
+- `revokeCurrentMedia` function reuses `releaseMediaSource`
+- `Watch Later` now releases blob URLs created for local files
 - `README.md` updated
 ## [1.4] - 2026-10-03
 ### Added

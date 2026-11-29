@@ -13,6 +13,13 @@ const CONFIG = {
     RECENT_TITLE_RATIO: 11,
     COMPLETED_PERCENT: 97,
     VOLUME_STEP: 0.1,
+    // 恢复窗口上限：源迟迟未就绪（慢源/时长待定）时等到此上限再降级，
+    // 避免过早收尾导致无法按记录恢复。
+    RESTORE_POLL_TIMEOUT_MS: 10000,
+    // 源已就绪后等待 seekable 范围出现的宽限；仍无范围则视为不可 seek（如直播流）。
+    RESTORE_SEEKABLE_GRACE_MS: 1500,
+    RESTORE_START_TOLERANCE_SECONDS: 1.0,
+    RESTORE_SETTLED_TOLERANCE_SECONDS: 0.5,
   },
 
   FILES: {
@@ -161,7 +168,17 @@ const state = {
   currentTitle: "",
   videoLastTime: null,
   totalWatchTime: getWatchTime(),
-  accumulatedWatchTime: 0
+  accumulatedWatchTime: 0,
+  expectedSrc: "",
+  progressRestored: false,
+  restoreSettled: false,
+  restoreTarget: null,
+  restoreSeekIssued: false,
+  currentLoadId: 0,
+  restoreCleanup: null,
+  restoreTimer: null,
+  restoreDeadline: null,
+  restoreReadyAt: null
 }
 
 function formatTime(totalSeconds) {
@@ -253,9 +270,66 @@ function truncateTitle(title, maxLength = CONFIG.LIMITS.TITLE_MAX_LENGTH) {
   return title.length > maxLength ? title.slice(0, maxLength - 3) + "..." : title;
 }
 
-function playVideo(video, subtitle = "", title = null, videoType = "url", subtitleType = "url") {
-  revokeCurrentMedia();
+function getProgressPercent() {
+  const duration = DOM.player.duration;
+  if (!state.currentVideo || !Number.isFinite(duration) || duration <= 0) {
+    return null;
+  }
+
+  return Math.min(100, Math.round((DOM.player.currentTime / duration) * 100));
+}
+
+function writeCurrentProgress() {
+  // 该视频尚未完成进度恢复、且位置仍在起点附近时不要写回，
+  // 避免快速切换把已保存的进度覆盖为 0。
+  if (!state.progressRestored &&
+      DOM.player.currentTime < CONFIG.LIMITS.RESTORE_START_TOLERANCE_SECONDS) {
+    return;
+  }
+  const percent = getProgressPercent();
+  if (percent === null) return;
+
+  let recent = getRecent();
+  const idx = recent.findIndex(item => item.video === state.currentVideo);
+  if (idx === -1) return;
+
+  recent[idx].progress = percent;
+  setRecent(recent);
+  renderRecent();
+}
+
+function releaseMediaSource(src, type) {
+  if (src && type === "local") {
+    URL.revokeObjectURL(src);
+  }
+}
+
+function resetPlayerState() {
+  clearRestoreWatcher();
+  DOM.player.pause();
+  // 源以 <source> 子元素形式存在，清空子元素并 load() 才会真正卸载旧媒体。
   DOM.player.innerHTML = "";
+  DOM.player.load();
+
+  revokeCurrentMedia();
+
+  state.currentVideo = null;
+  state.currentVideoType = "url";
+  state.currentSubtitle = "";
+  state.currentSubtitleType = "url";
+  state.currentTitle = "";
+  state.videoLastTime = null;
+  state.expectedSrc = "";
+  state.progressRestored = false;
+  state.restoreSettled = false;
+  state.restoreTarget = null;
+  state.restoreSeekIssued = false;
+}
+
+function playVideo(video, subtitle = "", title = null, videoType = "url", subtitleType = "url") {
+  // 先把当前视频的观看百分比写回最近列表，再释放旧播放器状态。
+  writeCurrentProgress();
+  resetPlayerState();
 
   const sourceElement = document.createElement("source");
   sourceElement.src = video;
@@ -272,27 +346,196 @@ function playVideo(video, subtitle = "", title = null, videoType = "url", subtit
     DOM.player.textTracks[0].mode = "showing";
   }
 
-  DOM.player.load();
-  DOM.player.play().catch(() => {});
-
   state.currentVideo = video;
   state.currentVideoType = videoType;
   state.currentTitle = title || (videoType==="url"? video.split("/").pop(): title);
   state.currentSubtitle = subtitle;
   state.currentSubtitleType = subtitleType;
+  state.expectedSrc = video;
+  state.progressRestored = false;
+  state.currentLoadId += 1;
+  const loadId = state.currentLoadId;
   updateDownloadButtons();
+
+  // 每次换源都安装一套独立、绑定本次令牌的恢复流程。
+  // 较早请求的回调即使晚到，也会因令牌不匹配被忽略。
+  watchForMetadata(loadId);
+
+  DOM.player.load();
+  DOM.player.play().catch(() => {});
+}
+
+function clearRestoreWatcher() {
+  if (state.restoreCleanup) {
+    state.restoreCleanup();
+    state.restoreCleanup = null;
+  }
+  if (state.restoreTimer !== null) {
+    clearTimeout(state.restoreTimer);
+    state.restoreTimer = null;
+  }
+  state.restoreDeadline = null;
+  state.restoreReadyAt = null;
+}
+
+function settleRestore() {
+  state.progressRestored = true;
+  state.restoreSettled = true;
+  clearRestoreWatcher();
+}
+
+function watchForMetadata(loadId) {
+  clearRestoreWatcher();
+  state.restoreSettled = false;
+  state.restoreTarget = null;
+  state.restoreSeekIssued = false;
+
+  const onMediaUpdate = () => {
+    if (loadId !== state.currentLoadId || state.restoreSettled) return;
+    // seek 落地后位置已是目标值，立即收尾。
+    if (state.restoreSeekIssued &&
+        Math.abs(DOM.player.currentTime - state.restoreTarget) < CONFIG.LIMITS.RESTORE_SETTLED_TOLERANCE_SECONDS) {
+      settleRestore();
+      return;
+    }
+    scheduleSeekRetry(loadId);
+  };
+
+  const events = ["loadedmetadata", "durationchange", "loadeddata", "canplay", "progress", "seeked"];
+  state.restoreCleanup = () => {
+    events.forEach((name) => DOM.player.removeEventListener(name, onMediaUpdate));
+  };
+  events.forEach((name) => DOM.player.addEventListener(name, onMediaUpdate));
+
+  // 清空旧源时浏览器会同步派发 emptied，随后新源的元数据可能已经就绪，
+  // 事件订阅晚于状态就绪时用轮询兜底，避免错过一次性事件。
+  scheduleSeekRetry(loadId);
+}
+
+function scheduleSeekRetry(loadId) {
+  if (state.restoreTimer !== null || state.restoreSettled) return;
+  const now = Date.now();
+  if (state.restoreDeadline === null) {
+    state.restoreDeadline = now + CONFIG.LIMITS.RESTORE_POLL_TIMEOUT_MS;
+  }
+  const deadline = state.restoreDeadline;
+  if (state.restoreReadyAt === null && isCurrentSourceReady()) {
+    state.restoreReadyAt = now;
+  }
+  state.restoreTimer = setTimeout(function poll() {
+    state.restoreTimer = null;
+    if (loadId !== state.currentLoadId || state.restoreSettled) return;
+
+    if (canSeekToSavedPosition()) {
+      applySavedPosition(loadId);
+      // 已发出 seek 且位置到位即收尾；否则在剩余窗口内等待 seeked。
+      if (state.restoreSettled) return;
+    }
+
+    if (state.restoreReadyAt === null && isCurrentSourceReady()) {
+      state.restoreReadyAt = Date.now();
+    }
+
+    // 源已就绪、但等待 seekable 范围的宽限已过：视为不可 seek（如直播流）收尾。
+    if (state.restoreReadyAt !== null &&
+        Date.now() - state.restoreReadyAt >= CONFIG.LIMITS.RESTORE_SEEKABLE_GRACE_MS) {
+      settleRestore();
+      return;
+    }
+
+    if (Date.now() < deadline) {
+      // 源可能还没就绪（慢速/大文件/时长待定），或 seek 尚未稳定，继续等到超时。
+      state.restoreTimer = setTimeout(poll, 50);
+      return;
+    }
+    // 硬超时：元数据/时长迟迟未就绪也必须收尾并允许进度写回，
+    // 否则该视频整个会话都不会再记录进度。
+    settleRestore();
+  }, 0);
+}
+
+function applySavedPosition(loadId) {
+  if (loadId !== state.currentLoadId) return;
+  const duration = DOM.player.duration;
+  // 时长未知（如 MediaRecorder 生成的 Infinity 时长）时无法按百分比定位，
+  // 等 durationchange 提供真实时长；轮询超时后会收尾并允许进度写回。
+  if (!Number.isFinite(duration) || duration <= 0) return;
+
+  // 目标只在本次加载内解析一次，避免中途进度写回改变目标。
+  if (state.restoreTarget === null) {
+    const recent = getRecent();
+    const idx = recent.findIndex(item => item.video === state.currentVideo);
+    if (idx === -1) {
+      settleRestore();
+      return;
+    }
+    // 按视频自己的记录恢复；100% 保持为片尾，不擅自缩减。
+    state.restoreTarget = Math.min(
+      (recent[idx].progress / 100) * duration,
+      duration
+    );
+    // 解析目标后即允许进度写回，恢复正常播放期间的进度记录。
+    state.progressRestored = true;
+  }
+
+  // seek 只发一次：重复下发会覆盖用户在恢复期间的手动拖动。
+  if (state.restoreSeekIssued) return;
+
+  const target = state.restoreTarget;
+  const position = DOM.player.currentTime;
+  if (Math.abs(position - target) < CONFIG.LIMITS.RESTORE_SETTLED_TOLERANCE_SECONDS) {
+    settleRestore();
+    return;
+  }
+  // 位置已明显离开起点（视频已播放或被用户手动拖动），以当前位置为准，
+  // 不要把播放位置回拉，避免覆盖用户操作。代价是极慢的源在恢复窗口内
+  // 自动播放超过该阈值时不再精确定位，属可接受的降级。
+  if (position > CONFIG.LIMITS.RESTORE_START_TOLERANCE_SECONDS) {
+    settleRestore();
+    return;
+  }
+  state.restoreSeekIssued = true;
+  DOM.player.currentTime = target;
+}
+
+function resolveMediaUrl(src) {
+  try {
+    return new URL(src, window.location.href).href;
+  } catch {
+    return src;
+  }
+}
+
+function isCurrentSourceReady() {
+  const player = DOM.player;
+  // 校验播放器实际加载的源就是本次目标源，排除上一个视频的残留元数据。
+  if (!state.expectedSrc || !player.currentSrc) return false;
+  if (player.currentSrc !== resolveMediaUrl(state.expectedSrc)) return false;
+  if (player.readyState < HTMLMediaElement.HAVE_METADATA) return false;
+  if (!Number.isFinite(player.duration) || player.duration <= 0) return false;
+  return true;
+}
+
+function canSeekToSavedPosition() {
+  if (!isCurrentSourceReady()) return false;
+  const seekable = DOM.player.seekable;
+  // seekable 范围可能短暂为空，也可能是直播流这类确实无法 seek 的源。
+  // 只有出现包含 0 的范围才认为可以精确定位。
+  if (seekable.length === 0) return false;
+  return seekable.start(0) === 0;
 }
 
 
 function saveRecent(title, video, videoType, subtitle="", subtitleType="url") {
   let recent = getRecent();
   let progress = 0;
-  const idx = recent.findIndex(item => item.title===title);
+  // 按视频地址定位条目，避免同名不同地址互相覆盖。
+  const idx = recent.findIndex(item => item.video===video);
   if(idx!==-1) {
     progress = recent[idx].progress;
   }
 
-  recent = recent.filter(item => !(item.title===title));
+  recent = recent.filter(item => item.video!==video);
 
   recent.unshift({title, video, videoType, subtitle, subtitleType, progress});
   if(recent.length>CONFIG.LIMITS.RECENT_SIZE) recent = recent.slice(0,CONFIG.LIMITS.RECENT_SIZE);
@@ -301,13 +544,13 @@ function saveRecent(title, video, videoType, subtitle="", subtitleType="url") {
   renderRecent();
 }
 
-function removeRecent(title) {
+function removeRecent(video) {
   showConfirm(CONFIG.MESSAGES.CONFIRM_REMOVE, {
     confirmText: "Remove"
   }).then((result) => {
       if (result.isConfirmed) {
         let recent = getRecent();
-        recent = recent.filter(item => !(item.title===title));
+        recent = recent.filter(item => item.video!==video);
         setRecent(recent);
         renderRecent();
       }
@@ -325,25 +568,16 @@ function removeAllVideos() {
 }
 
 function updateProgress() {
-  if(!state.currentVideo || !DOM.player.duration) return;
-  const percent = Math.min(100, Math.round((DOM.player.currentTime/DOM.player.duration)*100));
+  // 元数据恢复完成前不要写进度，否则会把已保存的进度覆盖为 0。
+  if (!state.progressRestored) return;
+  const percent = getProgressPercent();
+  if (percent === null) return;
   let recent = getRecent();
   const idx = recent.findIndex(item => item.video===state.currentVideo);
   if(idx!==-1) {
     recent[idx].progress = percent;
     setRecent(recent);
     renderRecent();
-  }
-}
-
-function loadPlayerTime() {
-  if(!state.currentVideo || !DOM.player.duration) return;
-  let recent = getRecent();
-  const idx = recent.findIndex(item => item.video===state.currentVideo);
-  if(idx!==-1) {
-    const currentTime = (recent[idx].progress / 100) * DOM.player.duration
-    DOM.player.currentTime = currentTime;
-    
   }
 }
 
@@ -385,7 +619,7 @@ function createRecentItem(item, maxLimit) {
 
 function attachRecentEvents(item, spanTitle, spanRemove) {
   spanRemove.addEventListener("click", () => {
-    removeRecent(item.title);
+    removeRecent(item.video);
   });
 
   spanTitle.addEventListener("click", () => {
@@ -469,13 +703,8 @@ function getFormData() {
 }
 
 function revokeCurrentMedia() {
-  if (state.currentVideoType === "local" && state.currentVideo) {
-    URL.revokeObjectURL(state.currentVideo);
-  }
-
-  if (state.currentSubtitleType === "local" && state.currentSubtitle) {
-    URL.revokeObjectURL(state.currentSubtitle);
-  }
+  releaseMediaSource(state.currentVideo, state.currentVideoType);
+  releaseMediaSource(state.currentSubtitle, state.currentSubtitleType);
 }
 
 
@@ -511,6 +740,9 @@ DOM.watchLaterButton.addEventListener("click", () => {
     data.subtitleSrc,
     data.subtitleType
   );
+  // 本地文件只为生成条目地址而创建了临时地址，条目无法跨会话复用，立即释放避免泄漏。
+  releaseMediaSource(data.videoSrc, data.videoType);
+  releaseMediaSource(data.subtitleSrc, data.subtitleType);
   showAlert(CONFIG.MESSAGES.WATCH_LATER_ADDED, {icon: "success"});
 });
 
@@ -519,7 +751,6 @@ DOM.player.addEventListener("timeupdate", () => {
   updateWatchTime();
   handleSkipButton();
 });
-DOM.player.addEventListener("loadedmetadata", loadPlayerTime);
 window.addEventListener("DOMContentLoaded", () => {
   DOM.watchTime.textContent = formatTime(state.totalWatchTime);
   loadFromQuery();

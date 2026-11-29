@@ -48,6 +48,9 @@ It supports both online and local video playback with optional subtitles.
 
 ### Recent Plays
 - Neovid automatically saves the **last 30 videos** and your **view progress**
+- Entries are tracked **per video address**, so two different videos with the same file name keep independent progress
+- Switching videos writes the current progress back first, then restores the new video's own position
+- Local files and local subtitles use temporary addresses that are released when you switch away
 - Data is stored locally in your browser (no server involved)
 - You can **export** your recent plays to a file for backup or transfer
 - You can **import** a previously exported file to restore your recent plays
@@ -92,6 +95,17 @@ Then open your browser and visit:
 ```console
 http://localhost:5005
 ```
+
+### Acceptance Tests
+
+The switch-source flow (progress write-back, resume position, temporary address release, and rapid-switch races) has a browser-driven acceptance test:
+
+```console
+npm install playwright
+node tests/acceptance.js
+```
+
+It serves the app locally, records small WebM clips into your OS temp directory, and asserts the full contract. Nothing binary is committed.
 
 ## Dependencies
 
