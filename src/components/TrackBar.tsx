@@ -24,6 +24,7 @@ const TrackBar = ({
   const [isHover, setIsHover] = useState(false);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const getPercentage = (): string => {
+    if (!total || total <= 0) return "0%";
     const percentage = (current / total) * 100;
     return `${percentage}%`;
   };
